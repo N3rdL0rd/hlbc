@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hlbc::index::{full_func_name, SearchIndex};
-use hlbc::Bytecode;
+use hlbc::{Bytecode, FunPtr};
 use hlbc_equiv::score::{self, CompareOptions, ProjectReport, ScoreOneResult};
 use hlbc_equiv::Signer;
 use serde_json::{json, Map, Value};
@@ -650,8 +650,26 @@ fn lookup_response(code: &Bytecode, idx: &SearchIndex, name: &str) -> Value {
 }
 
 fn image_info(code: &Bytecode) -> Value {
+    // `functions()` iterates every findex slot — HL functions AND native
+    // stubs interleaved — so the raw count exceeds the number of decompilable
+    // Haxe functions (which is what the Python server's SearchIndex counted).
+    // Report both so callers aren't confused by the larger number.
+    let mut hl_functions = 0usize;
+    let mut native_funs = 0usize;
+    for f in code.functions() {
+        match f {
+            FunPtr::Fun(_) => hl_functions += 1,
+            FunPtr::Native(_) => native_funs += 1,
+        }
+    }
     json!({
-        "functions": code.functions().count(),
+        // Total findex-resolvable entries (functions + natives), matching
+        // `code.functions().count()`.
+        "functions": hl_functions + native_funs,
+        // Haxe functions only (decompilable), analogous to Python's count.
+        "hl_functions": hl_functions,
+        // Native stubs reachable through the findex space.
+        "native_entries": native_funs,
         "natives": code.natives.len(),
         "types": code.types.len(),
         "strings": code.strings.len(),

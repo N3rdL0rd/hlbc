@@ -12,7 +12,8 @@ use std::fmt::Debug;
 use std::ops::Index;
 
 use crate::opcodes::Opcode;
-use crate::types::{
+// Re-exported so consumers can name these without reaching into `types::`.
+pub use crate::types::{
     ConstantDef, FunPtr, Function, Native, ObjField, RefFloat, RefFun, RefGlobal, RefInt,
     RefString, RefType, Type, TypeObj,
 };
