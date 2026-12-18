@@ -28,7 +28,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use hlbc::index::{full_func_name, SearchIndex};
 use hlbc::Bytecode;
@@ -43,11 +43,43 @@ const MAX_CACHE: usize = 4;
 // Scorer — port of score_server.Scorer (image cache + handle dispatch)
 // ---------------------------------------------------------------------------
 
+/// A cached recompiled image. Signers are built lazily on first use and kept
+/// here so signature memoisation (`done` map) persists across requests instead
+/// of being rebuilt per call — the `&'static` inside each signer points into
+/// `code`, which lives exactly as long as this entry (same `Arc`), satisfying
+/// `Signer::new_static`'s contract.
+struct ImageEntry {
+    code: Bytecode,
+    index: SearchIndex,
+    /// (strict, relaxed) signers, ignore_positions=true, built on first use.
+    signers: OnceLock<(Signer<'static>, Signer<'static>)>,
+}
+
+impl ImageEntry {
+    /// The (strict, relaxed) signer pair, building them on first call.
+    fn signers(&self) -> &(Signer<'static>, Signer<'static>) {
+        self.signers.get_or_init(|| {
+            // SAFETY: `self.code` lives inside this `ImageEntry`, which is
+            // kept alive by the same `Arc` as the signers stored here; the
+            // signers can never be used after `self` is dropped.
+            unsafe {
+                (
+                    Signer::new_static(&self.code, true, true),
+                    Signer::new_static(&self.code, false, true),
+                )
+            }
+        })
+    }
+}
+
 struct Scorer {
     original: Bytecode,
     orig_index: SearchIndex,
-    /// (path, mtime_ns, size) -> (Bytecode, SearchIndex)
-    cache: Mutex<HashMap<(String, i64, u64), Arc<(Bytecode, SearchIndex)>>>,
+    /// Cached (strict, relaxed) signers for the original image, built lazily.
+    /// Same co-lifetime argument as `ImageEntry::signers`.
+    orig_signers: OnceLock<(Signer<'static>, Signer<'static>)>,
+    /// (path, mtime_ns, size) -> ImageEntry
+    cache: Mutex<HashMap<(String, i64, u64), Arc<ImageEntry>>>,
     /// Serialises recomp loads (Python `_load_lock`).
     loading: Mutex<()>,
 }
@@ -65,12 +97,28 @@ impl Scorer {
         Ok(Self {
             original,
             orig_index,
+            orig_signers: OnceLock::new(),
             cache: Mutex::new(HashMap::new()),
             loading: Mutex::new(()),
         })
     }
 
-    fn recompiled(&self, hl_path: &str) -> Result<Arc<(Bytecode, SearchIndex)>, String> {
+    /// The original image's (strict, relaxed) signers, memoised across
+    /// requests. `&self.original` is stable for the Scorer's lifetime.
+    fn orig_signers(&self) -> &(Signer<'static>, Signer<'static>) {
+        self.orig_signers.get_or_init(|| {
+            // SAFETY: `self.original` is owned by `self` for the Scorer's
+            // whole lifetime; signers stored in `self` never outlive it.
+            unsafe {
+                (
+                    Signer::new_static(&self.original, true, true),
+                    Signer::new_static(&self.original, false, true),
+                )
+            }
+        })
+    }
+
+    fn recompiled(&self, hl_path: &str) -> Result<Arc<ImageEntry>, String> {
         let p = PathBuf::from(hl_path);
         let p = if p.is_absolute() {
             p
@@ -105,7 +153,11 @@ impl Scorer {
         let code =
             Bytecode::from_file(&p).map_err(|e| format!("cannot load hl {:?}: {}", hl_path, e))?;
         let index = SearchIndex::build(&code);
-        let entry = Arc::new((code, index));
+        let entry = Arc::new(ImageEntry {
+            code,
+            index,
+            signers: OnceLock::new(),
+        });
         {
             let mut cache = self.cache.lock().unwrap();
             // Bound memory: drop everything when full (Python keeps 4 LRU;
@@ -201,9 +253,13 @@ impl Scorer {
             Ok(r) => r,
             Err(e) => return json!({"error": e}),
         };
-        let (code, idx) = &*recomp;
-        let orig_signer = Signer::new(&self.original, strict, true);
-        let recomp_signer = Signer::new(code, strict, true);
+        let (code, idx) = (&recomp.code, &recomp.index);
+        // Reuse the per-image signers so signature memoisation persists
+        // across requests (strict flag selects the variant).
+        let (orig_strict, orig_relaxed) = self.orig_signers();
+        let orig_signer = if strict { orig_strict } else { orig_relaxed };
+        let (recomp_strict, recomp_relaxed) = recomp.signers();
+        let recomp_signer = if strict { recomp_strict } else { recomp_relaxed };
 
         // Build the (orig_name, recomp_name) pair list exactly like Python.
         let pair_list: Vec<(String, Option<String>)> = if let Some(pairs) = pairs {
@@ -263,8 +319,8 @@ impl Scorer {
                     recomp_name.as_deref(),
                     want_diff,
                     use_equivalence,
-                    &orig_signer,
-                    &recomp_signer,
+                    orig_signer,
+                    recomp_signer,
                 )
             }));
             let mut result = match result {
@@ -304,7 +360,7 @@ impl Scorer {
             Ok(r) => r,
             Err(e) => return json!({"error": e}),
         };
-        let (code, _idx) = &*recomp;
+        let code = &recomp.code;
         let relaxed = obj.get("relaxed").and_then(Value::as_bool).unwrap_or(false);
         let strict = obj.get("strict").and_then(Value::as_bool).unwrap_or(true) && !relaxed;
         let use_equivalence = obj
@@ -380,8 +436,7 @@ impl Scorer {
         {
             match self.recompiled(hl) {
                 Ok(r) => {
-                    let (code, _idx) = &*r;
-                    out.insert("recompiled".into(), image_info(code));
+                    out.insert("recompiled".into(), image_info(&r.code));
                 }
                 Err(e) => {
                     out.insert("recompiled_error".into(), json!(e));
@@ -401,11 +456,11 @@ impl Scorer {
         {
             match self.recompiled(hl) {
                 Ok(r) => {
-                    let (code, idx) = &*r;
-                    let names: Vec<String> = idx
-                        .search(code, query)
+                    let names: Vec<String> = r
+                        .index
+                        .search(&r.code, query)
                         .iter()
-                        .map(|f| full_func_name(code, *f))
+                        .map(|f| full_func_name(&r.code, *f))
                         .collect();
                     json!({"results": names})
                 }
@@ -434,8 +489,7 @@ impl Scorer {
         {
             match self.recompiled(hl) {
                 Ok(r) => {
-                    let (code, idx) = &*r;
-                    lookup_response(code, idx, name)
+                    lookup_response(&r.code, &r.index, name)
                 }
                 Err(e) => json!({"error": e}),
             }
@@ -749,9 +803,12 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let (code, idx) = &*recomp;
-        let orig_signer = Signer::new(&scorer.original, true, true);
-        let recomp_signer = Signer::new(code, true, true);
+        let code = &recomp.code;
+        let idx = &recomp.index;
+        let (orig_strict, _) = scorer.orig_signers();
+        let (recomp_strict, _) = recomp.signers();
+        let orig_signer = orig_strict;
+        let recomp_signer = recomp_strict;
         if compare_all || (names.is_empty() && pairs.is_empty()) {
             let report: ProjectReport =
                 score::compare_projects(&scorer.original, code, CompareOptions::default());
@@ -789,8 +846,8 @@ fn main() {
                 &name,
                 recomp_name.as_deref(),
                 diff,
-                &orig_signer,
-                &recomp_signer,
+                orig_signer,
+                recomp_signer,
             );
             if let Some(rn) = &recomp_name {
                 if *rn != name {

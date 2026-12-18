@@ -266,6 +266,31 @@ impl<'a> Clone for Signer<'a> {
 }
 
 impl<'a> Signer<'a> {
+    /// Like [`Signer::new`] but returns a `Signer<'static>` whose lifetime is
+    /// unbounded. Sound only when the `Bytecode` is kept alive at least as
+    /// long as every clone of the returned signer — e.g. when the signer is
+    /// stored in the same `Arc` as the image it signs. Used by the score
+    /// server's image cache so per-request signers can be memoised across
+    /// requests.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee `code` outlives every use of the returned
+    /// signer. Storing both in one `Arc` and never detaching the signer from
+    /// that `Arc` satisfies this.
+    pub unsafe fn new_static(code: &Bytecode, strict: bool, ignore_positions: bool) -> Signer<'static> {
+        let code: &'static Bytecode = unsafe { &*(code as *const Bytecode) };
+        Signer {
+            inner: Arc::new(Inner {
+                code,
+                strict,
+                ignore_positions,
+                done: RwLock::new(HashMap::new()),
+            }),
+            _p: PhantomData,
+        }
+    }
+
     pub fn new(code: &'a Bytecode, strict: bool, ignore_positions: bool) -> Self {
         // SAFETY: `Inner.code` is only dereferenced while an `Arc<Inner>` is
         // alive; every such Arc is owned by a `Signer<'a>` (bounded by the
