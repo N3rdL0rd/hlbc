@@ -37,7 +37,62 @@ use hlbc_equiv::Signer;
 use serde_json::{json, Map, Value};
 
 const DEFAULT_SOCKET: &str = "/tmp/deadcells-score.sock";
-const MAX_CACHE: usize = 4;
+/// Default cap on cached recompiled images (tunable via `--max-cache`).
+/// Each entry holds a full `Bytecode` (~hundreds of MB for hlboot.dat), so
+/// the cap bounds resident memory; 16 is ~a few GB worst case.
+const DEFAULT_MAX_CACHE: usize = 16;
+
+type CacheKey = (String, i64, u64);
+
+/// Tiny LRU over a `HashMap` + recency `VecDeque`. Capacity is small (the
+/// whole point is bounding memory), so O(n) order maintenance is fine.
+struct LruCache {
+    map: HashMap<CacheKey, Arc<ImageEntry>>,
+    /// Most-recently-used at the back.
+    order: std::collections::VecDeque<CacheKey>,
+    cap: usize,
+}
+
+impl LruCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+    fn get(&mut self, key: &CacheKey) -> Option<Arc<ImageEntry>> {
+        let hit = self.map.get(key).cloned();
+        if hit.is_some() {
+            // Move to back (most-recently-used).
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                let k = self.order.remove(pos).unwrap();
+                self.order.push_back(k);
+            }
+        }
+        hit
+    }
+    fn insert(&mut self, key: CacheKey, entry: Arc<ImageEntry>) {
+        if self.map.contains_key(&key) {
+            // Refresh recency without duplicating.
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+            self.map.insert(key, entry);
+            return;
+        }
+        while self.map.len() >= self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, entry);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Scorer — port of score_server.Scorer (image cache + handle dispatch)
@@ -78,14 +133,18 @@ struct Scorer {
     /// Cached (strict, relaxed) signers for the original image, built lazily.
     /// Same co-lifetime argument as `ImageEntry::signers`.
     orig_signers: OnceLock<(Signer<'static>, Signer<'static>)>,
-    /// (path, mtime_ns, size) -> ImageEntry
-    cache: Mutex<HashMap<(String, i64, u64), Arc<ImageEntry>>>,
+    /// (path, mtime_ns, size) -> ImageEntry, LRU-bounded.
+    cache: Mutex<LruCache>,
     /// Serialises recomp loads (Python `_load_lock`).
     loading: Mutex<()>,
 }
 
 impl Scorer {
     fn new(original_path: &str) -> Result<Self, String> {
+        Self::with_cache_cap(original_path, DEFAULT_MAX_CACHE)
+    }
+
+    fn with_cache_cap(original_path: &str, max_cache: usize) -> Result<Self, String> {
         eprintln!("loading original {} ...", original_path);
         let original = Bytecode::from_file(original_path)
             .map_err(|e| format!("cannot load original {:?}: {}", original_path, e))?;
@@ -98,7 +157,7 @@ impl Scorer {
             original,
             orig_index,
             orig_signers: OnceLock::new(),
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(LruCache::new(max_cache)),
             loading: Mutex::new(()),
         })
     }
@@ -133,9 +192,9 @@ impl Scorer {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
-        let key = (p.to_string_lossy().to_string(), mtime_ns, md.len());
+        let key: CacheKey = (p.to_string_lossy().to_string(), mtime_ns, md.len());
         {
-            let cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().unwrap();
             if let Some(hit) = cache.get(&key) {
                 return Ok(hit.clone());
             }
@@ -144,7 +203,7 @@ impl Scorer {
         // a single load (Python uses _load_lock + re-check).
         let loading = self.loading.lock().unwrap();
         {
-            let cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().unwrap();
             if let Some(hit) = cache.get(&key) {
                 return Ok(hit.clone());
             }
@@ -160,11 +219,6 @@ impl Scorer {
         });
         {
             let mut cache = self.cache.lock().unwrap();
-            // Bound memory: drop everything when full (Python keeps 4 LRU;
-            // clearing is simpler and still bounded).
-            if cache.len() >= MAX_CACHE {
-                cache.clear();
-            }
             cache.insert(key, entry.clone());
         }
         drop(loading);
@@ -715,6 +769,7 @@ fn main() {
     let mut recomp: Option<String> = None;
     let mut socket: Option<String> = None;
     let mut stdio = false;
+    let mut max_cache: usize = DEFAULT_MAX_CACHE;
     let mut names: Vec<String> = Vec::new();
     let mut compare_all = false;
     let mut diff = false;
@@ -736,6 +791,12 @@ fn main() {
                 socket = args.get(i).cloned();
             }
             "--stdio" => stdio = true,
+            "--max-cache" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                    max_cache = v.max(1);
+                }
+            }
             "--compare" | "--score-all" | "--compare-all" => compare_all = true,
             "--diff" => diff = true,
             "--variants" => variants = true,
@@ -760,6 +821,7 @@ fn main() {
                      \x20 --original PATH   original hlboot.dat (default: hlboot.dat)\n\
                      \x20 --socket PATH     Unix socket path (default: {})\n\
                      \x20 --stdio           read newline-delimited JSON on stdin\n\
+                     \x20 --max-cache N     cached recompiled images (default: {})\n\
                      \n\
                      Request JSON (score_server.py protocol):\n\
                      \x20 {{\"hl\": \"<recomp .dat>\", \"names\": [...], \"variants\": bool,\n\
@@ -773,7 +835,7 @@ fn main() {
                      \x20 --pair O R        score recomp name R against original O\n\
                      \x20 --variants        discover __vN siblings for names\n\
                      \x20 --diff            include unified diffs\n",
-                    DEFAULT_SOCKET
+                    DEFAULT_SOCKET, DEFAULT_MAX_CACHE
                 );
                 return;
             }
@@ -787,7 +849,7 @@ fn main() {
     }
 
     let original = original.unwrap_or_else(|| "hlboot.dat".to_string());
-    let scorer = match Scorer::new(&original) {
+    let scorer = match Scorer::with_cache_cap(&original, max_cache) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {}", e);
