@@ -565,10 +565,16 @@ pub fn func_asm_lines(code: &Bytecode, func: &Function) -> Vec<String> {
 /// Returns `2*M / (len(a)+len(b))`; `1.0` when both are empty (handled by the
 /// caller formula since total==0 -> NaN, so we special-case).
 pub fn score(a_lines: &[String], b_lines: &[String]) -> f64 {
-    let matches: usize = matching_blocks(a_lines, b_lines)
-        .iter()
-        .map(|m| m.2)
-        .sum();
+    score_blocks(a_lines, b_lines, &matching_blocks(a_lines, b_lines))
+}
+
+/// `score` given precomputed matching blocks (from [`matching_blocks`]).
+pub(crate) fn score_blocks(
+    a_lines: &[String],
+    b_lines: &[String],
+    blocks: &[(usize, usize, usize)],
+) -> f64 {
+    let matches: usize = blocks.iter().map(|m| m.2).sum();
     let total = a_lines.len() + b_lines.len();
     if total == 0 {
         1.0
@@ -579,7 +585,9 @@ pub fn score(a_lines: &[String], b_lines: &[String]) -> f64 {
 
 /// `SequenceMatcher.get_matching_blocks` summed over sizes. Omits the
 /// trailing `(len(a), len(b), 0)` dummy — its size is 0.
-fn matching_blocks(a: &[String], b: &[String]) -> Vec<(usize, usize, usize)> {
+/// `pub(crate)` so `score_one` can compute the blocks once and reuse them for
+/// both the score and the unified diff (avoids running SequenceMatcher twice).
+pub(crate) fn matching_blocks(a: &[String], b: &[String]) -> Vec<(usize, usize, usize)> {
     // autojunk: with isjunk=None, bjunk is empty. Elements appearing > 1% of
     // b (when len(b) >= 200) are "popular": excluded from b2j (so they can't
     // seed matches) but NOT treated as junk in the extension loops
@@ -1066,7 +1074,9 @@ pub fn score_one(
     };
     let oa = func_asm_lines(original, orig_fun);
     let rb = func_asm_lines(code, recomp_fun);
-    let s = score(&oa, &rb);
+    // Compute SequenceMatcher blocks once and reuse for score + diff.
+    let blocks = matching_blocks(&oa, &rb);
+    let s = score_blocks(&oa, &rb, &blocks);
     let so = orig_signer.signature(orig_fun);
     let sr = recomp_signer.signature(recomp_fun);
     let v = if so.digest.is_some() && so.matches(&sr) {
@@ -1077,7 +1087,7 @@ pub fn score_one(
         verdict::DIFFERENT
     };
     let diff = if want_diff {
-        Some(unified_diff(&oa, &rb, "orig", "rec", 2))
+        Some(unified_diff_blocks(&oa, &rb, &blocks, "orig", "rec", 2))
     } else {
         None
     };
@@ -1175,16 +1185,29 @@ pub fn unified_diff(
     tofile: &str,
     context: usize,
 ) -> String {
+    unified_diff_blocks(a, b, &matching_blocks(a, b), fromfile, tofile, context)
+}
+
+/// [`unified_diff`] given precomputed matching blocks (from
+/// [`matching_blocks`]) — avoids re-running SequenceMatcher when the caller
+/// already computed them for scoring.
+pub(crate) fn unified_diff_blocks(
+    a: &[String],
+    b: &[String],
+    blocks: &[(usize, usize, usize)],
+    fromfile: &str,
+    tofile: &str,
+    context: usize,
+) -> String {
     enum Op {
         Equal(usize, usize, usize),          // a_start, len (b derived)
         Change(usize, usize, usize, usize),  // a_start,a_end,b_start,b_end
     }
 
     // Matching blocks -> ops, tracking a/b positions.
-    let blocks = matching_blocks(a, b);
     let mut ops: Vec<Op> = Vec::new();
     let (mut ai, mut bi) = (0usize, 0usize);
-    for &(i, j, k) in &blocks {
+    for &(i, j, k) in blocks {
         if i > ai || j > bi {
             ops.push(Op::Change(ai, i, bi, j));
         }
