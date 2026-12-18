@@ -13,13 +13,10 @@ license.workspace = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-# Advanced formatting functionalities
-fmtools = { workspace = true }
 hlbc = { workspace = true }
-# Graph utilities
-petgraph = { workspace = true, optional = true }
+rayon = "1"
 
 [features]
 default = []
-alt = []
-alt-graph = ["alt", "petgraph"]
+# alt removed: experimental CFG superseded by cfg.rs
+# alt-graph removed

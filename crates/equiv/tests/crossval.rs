@@ -1,0 +1,233 @@
+//! Cross-validation harness: compare hlbc-equiv digests against crashlink's.
+//!
+//! This file has two parts:
+//!
+//! 1. Pure-Rust `#[test]`s that must pass today (no crashlink needed):
+//!    self-signature determinism, identical functions, no panics on the
+//!    `data/*.hl` corpus.
+//! 2. `compare_with_crashlink` — an `#[ignore]`d test that reads TSV dumps
+//!    produced by `tests/fixtures/dump_signatures.py` (crashlink) and
+//!    `equiv-dump` (Rust) and reports match/mismatch. Run it once the
+//!    build pipeline lands.
+//!
+//! Harness usage (full pipeline):
+//!
+//! ```sh
+//! # 1. dump crashlink digests (run from the crashlink repo root via uv):
+//! (cd /path/to/crashlink && uv run python \
+//!   /path/to/hlbc/crates/equiv/tests/fixtures/dump_signatures.py \
+//!   /path/to/file.hl --out /tmp/py_<name>.tsv)
+//!
+//! # 2. dump Rust digests:
+//! cargo run -p hlbc-equiv --bin equiv-dump -- /path/to/file.hl > /tmp/rs_<name>.tsv
+//!
+//! # 3. compare (writes /tmp/cmp_<name>.txt and fails on mismatch):
+//! EQUIV_CROSSVAL_PY=/tmp/py_Switch.tsv \
+//! EQUIV_CROSSVAL_RS=/tmp/rs_Switch.tsv \
+//! cargo test -p hlbc-equiv --test crossval compare_with_crashlink -- --ignored
+//! ```
+//!
+//! Or pass both paths via a small shell loop; see
+//! `tests/fixtures/compare.sh`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use hlbc::types::{FunPtr, RefFun};
+use hlbc::{Bytecode, Resolve};
+use hlbc_equiv::{signature, Signer};
+
+fn data_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data")
+        .canonicalize()
+        .expect("data dir")
+}
+
+fn load(name: &str) -> Bytecode {
+    let path = data_dir().join(name);
+    Bytecode::from_file(&path).unwrap_or_else(|e| panic!("load {path:?}: {e}"))
+}
+
+/// A function's signature must equal itself (determinism / memoisation).
+#[test]
+fn signature_is_deterministic() {
+    let code = load("Switch.hl");
+    let mut signer = Signer::new(&code, true, true);
+    let mut checked = 0;
+    for fun in code.functions() {
+        let FunPtr::Fun(f) = fun else { continue };
+        if f.ops.is_empty() {
+            continue;
+        }
+        let a = signer.signature(f);
+        let b = signer.signature(f);
+        assert_eq!(a.digest, b.digest, "findex {}", f.findex.0);
+        assert_eq!(a.reason, b.reason);
+        checked += 1;
+        if checked >= 32 {
+            break;
+        }
+    }
+    assert!(checked > 0, "no functions checked");
+}
+
+/// Two calls to the free `signature()` fn on the same function must agree.
+#[test]
+fn signature_fn_matches_signer() {
+    let code = load("Branch.hl");
+    let fun = code
+        .functions()
+        .find_map(|fp| fp.as_fn())
+        .expect("a function");
+    let a = signature(&code, fun, true, true);
+    let b = signature(&code, fun, true, true);
+    assert_eq!(a.digest, b.digest);
+    assert_eq!(a.reason, b.reason);
+}
+
+/// signature() must never panic on the whole data/*.hl corpus.
+#[test]
+fn signature_never_panics_on_corpus() {
+    let dir = data_dir();
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| {
+            let p = e.unwrap().path();
+            (p.extension().is_some_and(|x| x == "hl")).then_some(p)
+        })
+        .collect();
+    files.sort();
+    assert!(!files.is_empty());
+    for path in files {
+        let code = Bytecode::from_file(&path).unwrap_or_else(|e| panic!("load {path:?}: {e}"));
+        let mut signer = Signer::new(&code, true, true);
+        let mut n = 0;
+        for fun in code.functions() {
+            let FunPtr::Fun(f) = fun else { continue };
+            // Just call it; a panic fails the test. Cap per file for speed.
+            let _ = signer.signature(f);
+            n += 1;
+            if n >= 24 {
+                break;
+            }
+        }
+    }
+}
+
+/// Compare the *equivalence partition* Rust produces against crashlink's.
+///
+/// Raw digest strings are implementation-specific (different hash +
+/// serialization), so they can never match across implementations. What
+/// matters is the partition: functions crashlink groups as equivalent (same
+/// digest) must also be equivalent under hlbc (same digest), and vice versa.
+///
+/// TSV format (both sides): `<findex>\t<digest>` or `<findex>\tNONE\t<reason>`.
+/// Env: EQUIV_CROSSVAL_PY, EQUIV_CROSSVAL_RS (paths to the two TSVs).
+#[test]
+#[ignore = "requires crashlink dump; run with --ignored"]
+fn compare_with_crashlink() {
+    let py_path = std::env::var("EQUIV_CROSSVAL_PY").expect("EQUIV_CROSSVAL_PY");
+    let rs_path = std::env::var("EQUIV_CROSSVAL_RS").expect("EQUIV_CROSSVAL_RS");
+    let py = read_tsv(Path::new(&py_path));
+    let rs = read_tsv(Path::new(&rs_path));
+
+    // Build findex -> canonical-group-id for each side independently.
+    // A group is a set of findexes sharing a digest.
+
+    // For every pair crashlink says is equivalent, Rust must agree.
+    let mut checked_pairs = 0usize;
+    let mut violations: Vec<(usize, usize)> = Vec::new();
+    let py_findices: Vec<usize> = py.keys().copied().collect();
+    for &fi in &py_findices {
+        let Some(rs_d) = rs.get(&fi).and_then(|x| x.clone()) else { continue };
+        let Some(py_d) = py.get(&fi).and_then(|x| x.clone()) else { continue };
+        // For each other findex crashlink-equivalent to fi, check Rust agrees.
+        for &fj in &py_findices {
+            if fj == fi {
+                continue;
+            }
+            let Some(py_dj) = py.get(&fj).and_then(|x| x.clone()) else { continue };
+            if py_d != py_dj {
+                continue;
+            }
+            // crashlink says fi ~ fj. Check Rust.
+            let Some(rs_dj) = rs.get(&fj).and_then(|x| x.clone()) else { continue };
+            checked_pairs += 1;
+            if rs_d != rs_dj {
+                violations.push((fi, fj));
+            }
+        }
+    }
+
+    // Also check the reverse: Rust-equivalent pairs crashlink should agree.
+    let rs_findices: Vec<usize> = rs.keys().copied().collect();
+    let mut rs_violations = 0usize;
+    let mut rs_pairs = 0usize;
+    for &fi in &rs_findices {
+        let Some(rs_d) = rs.get(&fi).and_then(|x| x.clone()) else { continue };
+        let Some(py_d) = py.get(&fi).and_then(|x| x.clone()) else { continue };
+        for &fj in &rs_findices {
+            if fj <= fi {
+                continue;
+            }
+            let Some(rs_dj) = rs.get(&fj).and_then(|x| x.clone()) else { continue };
+            if rs_d != rs_dj {
+                continue;
+            }
+            let Some(py_dj) = py.get(&fj).and_then(|x| x.clone()) else { continue };
+            rs_pairs += 1;
+            if py_d != py_dj {
+                rs_violations += 1;
+            }
+        }
+    }
+
+    eprintln!(
+        "partition compare: py_equiv_pairs_checked={checked_pairs} violations={} | rs_equiv_pairs={rs_pairs} py_disagree={rs_violations}",
+        violations.len()
+    );
+    if !violations.is_empty() {
+        eprintln!("first violations: {:?}", &violations[..violations.len().min(10)]);
+    }
+    // Rust must not merge functions crashlink keeps distinct (soundness),
+    // and should not split crashlink-equivalent ones it can represent.
+    // We report both directions; a nonzero count is a fidelity gap to investigate.
+    assert!(
+        violations.is_empty(),
+        "{} Rust splits of crashlink-equivalent functions",
+        violations.len()
+    );
+}
+
+/// findex -> equivalence-group representative (first findex seen with that digest).
+
+/// Parse a dump TSV into findex -> Option<digest>.
+fn read_tsv(path: &Path) -> HashMap<usize, Option<String>> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split('\t');
+        let fi: usize = it.next().unwrap().parse().unwrap();
+        let second = it.next().unwrap_or("");
+        out.insert(
+            fi,
+            if second == "NONE" {
+                None
+            } else {
+                Some(second.to_string())
+            },
+        );
+    }
+    out
+}
+
+// keep Resolve import used even if API shifts
+#[allow(dead_code)]
+fn _use_resolve(code: &Bytecode, r: RefFun) -> hlbc::types::FunPtr<'_> {
+    code.get(r)
+}

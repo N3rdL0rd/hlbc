@@ -1,0 +1,812 @@
+//! `hlbc-score`: drop-in Rust replacement for Dead Cells Decomp's
+//! `tools/score_server.py` scoring server.
+//!
+//! Speaks the same newline-delimited JSON protocol over stdin/stdout
+//! (`--stdio`) or a Unix domain socket (`--socket PATH`, default
+//! `/tmp/deadcells-score.sock`), plus one-shot batch modes.
+//!
+//! Request/response shapes match `score_server.py` exactly:
+//!   {"hl": "<path>", "names": [...], "variants"?: bool,
+//!    "pairs"?: [[orig, recomp], ...], "diff"?: bool,
+//!    "strict"?: bool, "relaxed"?: bool, "use_equivalence"?: bool}
+//!   -> {"results": [{name, score, verdict, orig_ops, recomp_ops,
+//!                    recomp_name?, diff?, missing_in?, error?}, ...]}
+//!
+//! Verdicts: EQUIVALENT when behavioural signatures match, EXACT when the
+//! opcode score is 1.0, DIFFERENT otherwise, MISSING when a side lacks the
+//! function.
+//!
+//! Extra ops (not in the Python server, additive only):
+//!   {"op":"compare"|"score-all", "hl": path, ...} -> compare_project report
+//!   {"op":"info", "hl"?: path}                     -> image stats
+//!   {"op":"funcs", "hl"?: path, "query": substr}   -> matching names
+//!   {"op":"lookup", "name": "...", "hl"?: path}    -> name resolution
+//!
+//! All scoring lives in `hlbc_equiv::score` (port of diff_opcodes.py);
+//! this binary is transport + image cache + JSON shaping only.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use hlbc::index::{full_func_name, SearchIndex};
+use hlbc::Bytecode;
+use hlbc_equiv::score::{self, CompareOptions, ProjectReport, ScoreOneResult};
+use hlbc_equiv::Signer;
+use serde_json::{json, Map, Value};
+
+const DEFAULT_SOCKET: &str = "/tmp/deadcells-score.sock";
+const MAX_CACHE: usize = 4;
+
+// ---------------------------------------------------------------------------
+// Scorer — port of score_server.Scorer (image cache + handle dispatch)
+// ---------------------------------------------------------------------------
+
+struct Scorer {
+    original: Bytecode,
+    orig_index: SearchIndex,
+    /// (path, mtime_ns, size) -> (Bytecode, SearchIndex)
+    cache: Mutex<HashMap<(String, i64, u64), Arc<(Bytecode, SearchIndex)>>>,
+    /// Serialises recomp loads (Python `_load_lock`).
+    loading: Mutex<()>,
+}
+
+impl Scorer {
+    fn new(original_path: &str) -> Result<Self, String> {
+        eprintln!("loading original {} ...", original_path);
+        let original = Bytecode::from_file(original_path)
+            .map_err(|e| format!("cannot load original {:?}: {}", original_path, e))?;
+        let orig_index = SearchIndex::build(&original);
+        eprintln!(
+            "original ready ({} functions)",
+            original.functions().count()
+        );
+        Ok(Self {
+            original,
+            orig_index,
+            cache: Mutex::new(HashMap::new()),
+            loading: Mutex::new(()),
+        })
+    }
+
+    fn recompiled(&self, hl_path: &str) -> Result<Arc<(Bytecode, SearchIndex)>, String> {
+        let p = PathBuf::from(hl_path);
+        let p = if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir().map_err(|e| e.to_string())?.join(p)
+        };
+        let md =
+            std::fs::metadata(&p).map_err(|e| format!("cannot load hl {:?}: {}", hl_path, e))?;
+        let mtime_ns = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        let key = (p.to_string_lossy().to_string(), mtime_ns, md.len());
+        {
+            let cache = self.cache.lock().unwrap();
+            if let Some(hit) = cache.get(&key) {
+                return Ok(hit.clone());
+            }
+        }
+        // One load at a time so concurrent requests for the same image share
+        // a single load (Python uses _load_lock + re-check).
+        let loading = self.loading.lock().unwrap();
+        {
+            let cache = self.cache.lock().unwrap();
+            if let Some(hit) = cache.get(&key) {
+                return Ok(hit.clone());
+            }
+        }
+        eprintln!("loading recompiled {} ...", p.display());
+        let code =
+            Bytecode::from_file(&p).map_err(|e| format!("cannot load hl {:?}: {}", hl_path, e))?;
+        let index = SearchIndex::build(&code);
+        let entry = Arc::new((code, index));
+        {
+            let mut cache = self.cache.lock().unwrap();
+            // Bound memory: drop everything when full (Python keeps 4 LRU;
+            // clearing is simpler and still bounded).
+            if cache.len() >= MAX_CACHE {
+                cache.clear();
+            }
+            cache.insert(key, entry.clone());
+        }
+        drop(loading);
+        Ok(entry)
+    }
+
+    /// score_server.handle — request dispatch. `op` selects the mode;
+    /// absent/"score" is the Python protocol verbatim.
+    fn handle(&self, req: &Value) -> Value {
+        let Some(obj) = req.as_object() else {
+            return json!({"error": "request must be a JSON object"});
+        };
+        let op = obj.get("op").and_then(Value::as_str).unwrap_or("score");
+        match op {
+            "compare" | "score-all" | "compare_project" => self.handle_compare(obj),
+            "info" => self.handle_info(obj),
+            "funcs" => self.handle_funcs(obj),
+            "lookup" => self.handle_lookup(obj),
+            _ => self.handle_score(obj),
+        }
+    }
+
+    /// The Python score_server request handler, field-for-field.
+    fn handle_score(&self, obj: &Map<String, Value>) -> Value {
+        let hl = obj.get("hl").or_else(|| obj.get("recompiled"));
+        let variants = obj
+            .get("variants")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let names = obj.get("names");
+        let pairs = obj.get("pairs");
+        let want_diff = obj.get("diff").and_then(Value::as_bool).unwrap_or(false);
+        // diff_opcodes flags (not in score_server.py, accepted for parity).
+        let strict = obj.get("strict").and_then(Value::as_bool).unwrap_or(true);
+        let relaxed = obj.get("relaxed").and_then(Value::as_bool).unwrap_or(false);
+        let strict = if relaxed { false } else { strict };
+        let use_equivalence = obj
+            .get("use_equivalence")
+            .or_else(|| obj.get("equivalence"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+            && !obj
+                .get("no_equivalence")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+        let hl_ok = hl
+            .and_then(Value::as_str)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        if !hl_ok {
+            return json!({"error": "request requires 'hl' (path to recompiled hl)"});
+        }
+        let hl = hl.unwrap().as_str().unwrap();
+
+        if obj.contains_key("pairs") {
+            if obj.contains_key("names") || variants {
+                return json!({"error": "'pairs' cannot be combined with 'names' or 'variants'"});
+            }
+            let ok = pairs
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter().all(|p| {
+                        p.as_array()
+                            .map(|q| q.len() == 2 && q.iter().all(|x| x.is_string()))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if !ok {
+                return json!({
+                    "error": "'pairs' must be a list of [original name, recompiled name]"
+                });
+            }
+        } else {
+            let ok = names
+                .and_then(Value::as_array)
+                .map(|a| a.iter().all(|x| x.is_string()))
+                .unwrap_or(false);
+            if !ok {
+                return json!({"error": "request requires 'names' (list of strings)"});
+            }
+        }
+
+        let recomp = match self.recompiled(hl) {
+            Ok(r) => r,
+            Err(e) => return json!({"error": e}),
+        };
+        let (code, idx) = &*recomp;
+        let orig_signer = Signer::new(&self.original, strict, true);
+        let recomp_signer = Signer::new(code, strict, true);
+
+        // Build the (orig_name, recomp_name) pair list exactly like Python.
+        let pair_list: Vec<(String, Option<String>)> = if let Some(pairs) = pairs {
+            pairs
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    let a = p.as_array().unwrap();
+                    (
+                        a[0].as_str().unwrap().to_string(),
+                        Some(a[1].as_str().unwrap().to_string()),
+                    )
+                })
+                .collect()
+        } else {
+            let names: Vec<String> = names
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap().to_string())
+                .collect();
+            if variants {
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                score::variant_pairs(&refs, idx, code)
+                    .into_iter()
+                    .map(|(n, r)| (n.to_string(), r))
+                    .collect()
+            } else {
+                names.into_iter().map(|n| (n, None)).collect()
+            }
+        };
+
+        let mut results = Vec::new();
+        for (name, recomp_name) in pair_list {
+            if recomp_name.is_none() && variants {
+                // Never score the unmodified method when its siblings were not
+                // emitted (score_server.py variant_pairs None branch).
+                results.push(json!({
+                    "name": name, "score": 0.0, "verdict": "MISSING",
+                    "orig_ops": 0, "recomp_ops": 0, "missing_in": "variants",
+                }));
+                continue;
+            }
+            // score.rs's score_one uses Signer for both signatures; use_equivalence
+            // isn't a parameter there (it always tries signatures, matching
+            // score_server.py which has no such flag). For parity with
+            // diff_opcodes --no-equivalence we short-circuit below.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                score_one_result(
+                    &self.original,
+                    &self.orig_index,
+                    code,
+                    idx,
+                    &name,
+                    recomp_name.as_deref(),
+                    want_diff,
+                    use_equivalence,
+                    &orig_signer,
+                    &recomp_signer,
+                )
+            }));
+            let mut result = match result {
+                Ok(v) => v,
+                Err(_) => ScoreOneResult {
+                    name: name.clone(),
+                    score: 0.0,
+                    verdict: score::verdict::ERROR.into(),
+                    orig_ops: 0,
+                    recomp_ops: 0,
+                    missing_in: None,
+                    diff: None,
+                    recomp_name: None,
+                    error: Some("panic".into()),
+                },
+            };
+            // Python adds recomp_name only when it differs from name.
+            if let Some(rn) = recomp_name {
+                if rn != name {
+                    result.recomp_name = Some(rn);
+                }
+            }
+            results.push(serde_json::to_value(&result).unwrap());
+        }
+        json!({"results": results})
+    }
+
+    /// {"op":"compare", "hl": path, "strict"?, "relaxed"?,
+    ///  "use_equivalence"?, "game_only"?, "game_names"?, "src_dirs"?}
+    /// -> {"results": {name: FunctionResult}, "summary": {...}}
+    fn handle_compare(&self, obj: &Map<String, Value>) -> Value {
+        let hl = obj.get("hl").or_else(|| obj.get("recompiled"));
+        let Some(hl) = hl.and_then(Value::as_str) else {
+            return json!({"error": "request requires 'hl' (path to recompiled hl)"});
+        };
+        let recomp = match self.recompiled(hl) {
+            Ok(r) => r,
+            Err(e) => return json!({"error": e}),
+        };
+        let (code, _idx) = &*recomp;
+        let relaxed = obj.get("relaxed").and_then(Value::as_bool).unwrap_or(false);
+        let strict = obj.get("strict").and_then(Value::as_bool).unwrap_or(true) && !relaxed;
+        let use_equivalence = obj
+            .get("use_equivalence")
+            .or_else(|| obj.get("equivalence"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+            && !obj
+                .get("no_equivalence")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        // game_only: derive top-level names from src dirs (deadcells/src/game
+        // [+ windows]) like diff_opcodes.game_top_level_names, or accept an
+        // explicit "game_names" array.
+        let game_names: Option<std::collections::HashSet<String>> = if obj
+            .get("game_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            if let Some(arr) = obj.get("game_names").and_then(Value::as_array) {
+                Some(
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect(),
+                )
+            } else {
+                let mut dirs: Vec<String> = obj
+                    .get("src_dirs")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if dirs.is_empty() {
+                    // Conventional default relative to cwd.
+                    dirs.push("deadcells/src/game".to_string());
+                    if obj
+                        .get("include_windows")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        dirs.push("deadcells/src/windows".to_string());
+                    }
+                }
+                let dir_refs: Vec<&std::path::Path> =
+                    dirs.iter().map(std::path::Path::new).collect();
+                Some(score::game_top_level_names(&dir_refs, false))
+            }
+        } else {
+            None
+        };
+        let name_filter: Option<Box<dyn Fn(&str) -> bool>> = game_names.map(|names| {
+            Box::new(move |n: &str| score::is_game_function(n, &names)) as Box<dyn Fn(&str) -> bool>
+        });
+        let opts = CompareOptions {
+            strict,
+            use_equivalence,
+            name_filter: name_filter.as_deref(),
+        };
+        let report: ProjectReport = score::compare_projects(&self.original, code, opts);
+        json!({"results": report.results, "summary": report.summary})
+    }
+
+    fn handle_info(&self, obj: &Map<String, Value>) -> Value {
+        let mut out = Map::new();
+        out.insert("original".into(), image_info(&self.original));
+        if let Some(hl) = obj
+            .get("hl")
+            .or_else(|| obj.get("recompiled"))
+            .and_then(Value::as_str)
+        {
+            match self.recompiled(hl) {
+                Ok(r) => {
+                    let (code, _idx) = &*r;
+                    out.insert("recompiled".into(), image_info(code));
+                }
+                Err(e) => {
+                    out.insert("recompiled_error".into(), json!(e));
+                }
+            }
+        }
+        Value::Object(out)
+    }
+
+    /// {"op":"funcs", "hl"?: path, "query": substring} -> {"results": [names]}
+    fn handle_funcs(&self, obj: &Map<String, Value>) -> Value {
+        let query = obj.get("query").and_then(Value::as_str).unwrap_or("");
+        if let Some(hl) = obj
+            .get("hl")
+            .or_else(|| obj.get("recompiled"))
+            .and_then(Value::as_str)
+        {
+            match self.recompiled(hl) {
+                Ok(r) => {
+                    let (code, idx) = &*r;
+                    let names: Vec<String> = idx
+                        .search(code, query)
+                        .iter()
+                        .map(|f| full_func_name(code, *f))
+                        .collect();
+                    json!({"results": names})
+                }
+                Err(e) => json!({"error": e}),
+            }
+        } else {
+            let names: Vec<String> = self
+                .orig_index
+                .search(&self.original, query)
+                .iter()
+                .map(|f| full_func_name(&self.original, *f))
+                .collect();
+            json!({"results": names})
+        }
+    }
+
+    /// {"op":"lookup", "name": "...", "hl"?: path} -> {"matches": [...]}
+    fn handle_lookup(&self, obj: &Map<String, Value>) -> Value {
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            return json!({"error": "lookup requires 'name'"});
+        };
+        if let Some(hl) = obj
+            .get("hl")
+            .or_else(|| obj.get("recompiled"))
+            .and_then(Value::as_str)
+        {
+            match self.recompiled(hl) {
+                Ok(r) => {
+                    let (code, idx) = &*r;
+                    lookup_response(code, idx, name)
+                }
+                Err(e) => json!({"error": e}),
+            }
+        } else {
+            lookup_response(&self.original, &self.orig_index, name)
+        }
+    }
+}
+
+/// score_one honoring use_equivalence (score.rs's version always signs;
+/// score_server.py has no such flag, so this only matters for the extra ops).
+fn score_one_result(
+    original: &Bytecode,
+    orig_idx: &SearchIndex,
+    code: &Bytecode,
+    idx: &SearchIndex,
+    name: &str,
+    recomp_name: Option<&str>,
+    want_diff: bool,
+    use_equivalence: bool,
+    orig_signer: &Signer<'_>,
+    recomp_signer: &Signer<'_>,
+) -> ScoreOneResult {
+    if use_equivalence {
+        return score::score_one(
+            original,
+            orig_idx,
+            code,
+            idx,
+            name,
+            recomp_name,
+            want_diff,
+            orig_signer,
+            recomp_signer,
+        );
+    }
+    // --no-equivalence: opcode score only; EXACT iff 1.0 else DIFFERENT.
+    let of = orig_idx.find(original, name);
+    let Some(orig_fun) = of.iter().find_map(|f| f.as_fn()) else {
+        return ScoreOneResult {
+            name: name.to_string(),
+            score: 0.0,
+            verdict: score::verdict::MISSING.into(),
+            orig_ops: 0,
+            recomp_ops: 0,
+            missing_in: Some("original".into()),
+            diff: None,
+            recomp_name: None,
+            error: None,
+        };
+    };
+    let rf = idx.find(code, recomp_name.unwrap_or(name));
+    let Some(recomp_fun) = rf.iter().find_map(|f| f.as_fn()) else {
+        return ScoreOneResult {
+            name: name.to_string(),
+            score: 0.0,
+            verdict: score::verdict::MISSING.into(),
+            orig_ops: score::func_asm_lines(original, orig_fun).len(),
+            recomp_ops: 0,
+            missing_in: Some("recompiled".into()),
+            diff: None,
+            recomp_name: None,
+            error: None,
+        };
+    };
+    let oa = score::func_asm_lines(original, orig_fun);
+    let rb = score::func_asm_lines(code, recomp_fun);
+    let s = score::score(&oa, &rb);
+    ScoreOneResult {
+        name: name.to_string(),
+        score: s,
+        verdict: if s == 1.0 {
+            score::verdict::EXACT
+        } else {
+            score::verdict::DIFFERENT
+        }
+        .into(),
+        orig_ops: oa.len(),
+        recomp_ops: rb.len(),
+        missing_in: None,
+        diff: if want_diff {
+            Some(score::unified_diff(&oa, &rb, "orig", "rec", 2))
+        } else {
+            None
+        },
+        recomp_name: recomp_name.map(String::from),
+        error: None,
+    }
+}
+
+fn lookup_response(code: &Bytecode, idx: &SearchIndex, name: &str) -> Value {
+    let found = idx.find(code, name);
+    let funcs: Vec<Value> = found
+        .iter()
+        .map(|f| {
+            json!({
+                "findex": f.findex().0,
+                "name": full_func_name(code, *f),
+                "kind": if f.is_fun() { "function" } else { "native" },
+            })
+        })
+        .collect();
+    json!({"name": name, "matches": funcs})
+}
+
+fn image_info(code: &Bytecode) -> Value {
+    json!({
+        "functions": code.functions().count(),
+        "natives": code.natives.len(),
+        "types": code.types.len(),
+        "strings": code.strings.len(),
+        "version": code.version,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Transports
+// ---------------------------------------------------------------------------
+
+fn respond(line: &str, scorer: &Scorer) -> String {
+    if line.trim().is_empty() {
+        return String::new();
+    }
+    let resp = match serde_json::from_str::<Value>(line) {
+        Ok(req) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scorer.handle(&req)))
+            .unwrap_or_else(|_| json!({"error": "internal error"})),
+        Err(e) => json!({"error": format!("invalid JSON: {}", e)}),
+    };
+    let mut s = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"error\":\"serialize\"}".into());
+    s.push('\n');
+    s
+}
+
+fn serve_stdio(scorer: &Scorer) {
+    eprintln!("serving on stdin/stdout");
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let resp = respond(&line, scorer);
+        if resp.is_empty() {
+            continue;
+        }
+        if out.write_all(resp.as_bytes()).is_err() {
+            break;
+        }
+        let _ = out.flush();
+    }
+}
+
+fn serve_socket(scorer: &Scorer, sock_path: &str) -> i32 {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let path = PathBuf::from(sock_path);
+    if path.exists() {
+        // Probe like the Python server: a live listener means we refuse.
+        if UnixStream::connect(&path).is_ok() {
+            eprintln!(
+                "error: a server is already listening on {}; stop it first",
+                sock_path
+            );
+            return 2;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("error: cannot bind {}: {}", sock_path, e);
+            return 1;
+        }
+    };
+    eprintln!("serving on {}", sock_path);
+    // Scorer is Sync; threads borrow it for the process lifetime. Leak a
+    // reference rather than wrap in Arc (server runs until killed).
+    let scorer_ref: &'static Scorer = unsafe { &*(scorer as *const Scorer) };
+    for conn in listener.incoming() {
+        match conn {
+            Ok(stream) => {
+                std::thread::spawn(move || handle_conn(stream, scorer_ref));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    0
+}
+
+fn handle_conn(stream: std::os::unix::net::UnixStream, scorer: &Scorer) {
+    let reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+    let mut writer = match stream.try_clone() {
+        Ok(s) => BufWriter::new(s),
+        Err(_) => return,
+    };
+    for line in reader.lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let resp = respond(&line, scorer);
+        if resp.is_empty() {
+            continue;
+        }
+        if writer.write_all(resp.as_bytes()).is_err() || writer.flush().is_err() {
+            break;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut original: Option<String> = None;
+    let mut recomp: Option<String> = None;
+    let mut socket: Option<String> = None;
+    let mut stdio = false;
+    let mut names: Vec<String> = Vec::new();
+    let mut compare_all = false;
+    let mut diff = false;
+    let mut variants = false;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--original" | "--orig" | "-o" => {
+                i += 1;
+                original = args.get(i).cloned();
+            }
+            "--recompiled" | "--recomp" | "--hl" => {
+                i += 1;
+                recomp = args.get(i).cloned();
+            }
+            "--socket" => {
+                i += 1;
+                socket = args.get(i).cloned();
+            }
+            "--stdio" => stdio = true,
+            "--compare" | "--score-all" | "--compare-all" => compare_all = true,
+            "--diff" => diff = true,
+            "--variants" => variants = true,
+            "--name" | "-n" => {
+                i += 1;
+                if let Some(n) = args.get(i) {
+                    names.push(n.clone());
+                }
+            }
+            "--pair" => {
+                // --pair ORIG RECOMP (repeatable)
+                if i + 2 < args.len() {
+                    pairs.push((args[i + 1].clone(), args[i + 2].clone()));
+                    i += 2;
+                }
+            }
+            "--help" | "-h" => {
+                println!(
+                    "hlbc-score — HashLink bytecode scoring server\n\
+                     \n\
+                     Server mode (default when no --recomp):\n\
+                     \x20 --original PATH   original hlboot.dat (default: hlboot.dat)\n\
+                     \x20 --socket PATH     Unix socket path (default: {})\n\
+                     \x20 --stdio           read newline-delimited JSON on stdin\n\
+                     \n\
+                     Request JSON (score_server.py protocol):\n\
+                     \x20 {{\"hl\": \"<recomp .dat>\", \"names\": [...], \"variants\": bool,\n\
+                     \x20   \"pairs\": [[orig, recomp], ...], \"diff\": bool}}\n\
+                     \x20 -> {{\"results\": [{{name, score, verdict, orig_ops, recomp_ops, ...}}]}}\n\
+                     Extra ops: \"compare\"/\"score-all\", \"info\", \"funcs\", \"lookup\".\n\
+                     \n\
+                     One-shot mode (--recomp PATH):\n\
+                     \x20 --compare         compare_project over all original functions\n\
+                     \x20 --name NAME       score functions (repeatable, or positional)\n\
+                     \x20 --pair O R        score recomp name R against original O\n\
+                     \x20 --variants        discover __vN siblings for names\n\
+                     \x20 --diff            include unified diffs\n",
+                    DEFAULT_SOCKET
+                );
+                return;
+            }
+            other => {
+                if !other.starts_with('-') {
+                    names.push(other.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let original = original.unwrap_or_else(|| "hlboot.dat".to_string());
+    let scorer = match Scorer::new(&original) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    if let Some(recomp_path) = recomp {
+        let recomp = match scorer.recompiled(&recomp_path) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("{}", json!({"error": e}));
+                std::process::exit(1);
+            }
+        };
+        let (code, idx) = &*recomp;
+        let orig_signer = Signer::new(&scorer.original, true, true);
+        let recomp_signer = Signer::new(code, true, true);
+        if compare_all || (names.is_empty() && pairs.is_empty()) {
+            let report: ProjectReport =
+                score::compare_projects(&scorer.original, code, CompareOptions::default());
+            println!(
+                "{}",
+                json!({"results": report.results, "summary": report.summary})
+            );
+            return;
+        }
+        let pair_list: Vec<(String, Option<String>)> = if !pairs.is_empty() {
+            pairs.into_iter().map(|(o, r)| (o, Some(r))).collect()
+        } else if variants {
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            score::variant_pairs(&refs, idx, code)
+                .into_iter()
+                .map(|(n, r)| (n.to_string(), r))
+                .collect()
+        } else {
+            names.into_iter().map(|n| (n, None)).collect()
+        };
+        let mut results = Vec::new();
+        for (name, recomp_name) in pair_list {
+            if recomp_name.is_none() && variants {
+                results.push(json!({
+                    "name": name, "score": 0.0, "verdict": "MISSING",
+                    "orig_ops": 0, "recomp_ops": 0, "missing_in": "variants",
+                }));
+                continue;
+            }
+            let mut r = score::score_one(
+                &scorer.original,
+                &scorer.orig_index,
+                code,
+                idx,
+                &name,
+                recomp_name.as_deref(),
+                diff,
+                &orig_signer,
+                &recomp_signer,
+            );
+            if let Some(rn) = &recomp_name {
+                if *rn != name {
+                    r.recomp_name = Some(rn.clone());
+                }
+            }
+            results.push(serde_json::to_value(&r).unwrap());
+        }
+        println!("{}", json!({"results": results}));
+        return;
+    }
+
+    if stdio {
+        serve_stdio(&scorer);
+        return;
+    }
+    let sock = socket.unwrap_or_else(|| DEFAULT_SOCKET.to_string());
+    std::process::exit(serve_socket(&scorer, &sock));
+}

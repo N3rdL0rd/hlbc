@@ -1,0 +1,13 @@
+[package]
+name = "hlbc-equiv"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Behavioural-equivalence signatures for HashLink bytecode (port of crashlink.equivalence)"
+
+[dependencies]
+hlbc.workspace = true
+blake2 = "0.10"
+rayon = "1"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }

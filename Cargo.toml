@@ -5,7 +5,8 @@ members = [
     "crates/decompiler",
     "crates/cli",
     "crates/gui",
-    "crates/indexing"
+    "crates/indexing",
+    "crates/equiv"
 ]
 resolver = "2"
 
@@ -39,6 +40,7 @@ fuzzy-matcher = "0.3"
 # Advanced formatting functionalities
 fmtools = "0.1"
 hlbc = { version = "0.8", path = "crates/hlbc" }
+hlbc-equiv = { version = "0.1", path = "crates/equiv" }
 # Decompiler
 hlbc-decompiler = { version = "0.8", path = "crates/decompiler" }
 # Compile time code generation for hlbc::Opcode

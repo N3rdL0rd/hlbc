@@ -19,6 +19,8 @@ use crate::types::{
 
 pub mod analysis;
 pub mod fmt;
+/// Lazily-built per-image lookup indices and name resolution.
+pub mod index;
 /// Opcodes definitions.
 pub mod opcodes;
 /// All about reading bytecode
