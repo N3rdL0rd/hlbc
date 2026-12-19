@@ -257,3 +257,21 @@ fn optional_by_ref_argument_spelled_as_default_is_the_omitted_one() {
     assert_eq!(a.digest, b.digest, "{:?} vs {:?}", a.reason, b.reason);
     assert_ne!(c.digest, b.digest);
 }
+
+/// The cell's content arrives through a phi whose arms all write the default: the pending
+/// write is unsealed at the call site and resolved once every block is built. The spelled
+/// and omitted forms must agree; a phi whose arms disagree must not.
+#[test]
+fn optional_by_ref_argument_resolved_through_a_phi() {
+    let spelled = load("OptionalArgPhi.hl");
+    let omitted = load("OptionalArgPhiOmit.hl");
+    let mixed = load("OptionalArgPhiMixed.hl");
+    let mut signer_a = Signer::new(&spelled, true, true);
+    let mut signer_b = Signer::new(&omitted, true, true);
+    let mut signer_c = Signer::new(&mixed, true, true);
+    let a = signer_a.signature(main_f(&spelled));
+    let b = signer_b.signature(main_f(&omitted));
+    let c = signer_c.signature(main_f(&mixed));
+    assert_eq!(a.digest, b.digest, "{:?} vs {:?}", a.reason, b.reason);
+    assert_ne!(c.digest, b.digest);
+}

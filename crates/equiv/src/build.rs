@@ -578,6 +578,12 @@ struct Builder<'a> {
     ref_reach: Vec<HashSet<u32>>,
     /// findex -> param index -> default constant key for by-ref optional params.
     opt_defaults: HashMap<usize, HashMap<usize, Option<(String, Vec<Attr>)>>>,
+    /// (block, cell register) -> the cellwrite node most recently emitted for it.
+    cellwrite_nodes: HashMap<(u32, u32), u32>,
+    /// (call node, block, op index, positions, expected keys, cell register, pending node,
+    /// ref node): optional-argument candidates whose cell value was an unsealed phi at the
+    /// call site, revisited by `finish_optional_args` once every block is built.
+    deferred_calls: Vec<(u32, u32, usize, Vec<usize>, HashMap<usize, (String, Vec<Attr>)>, u32, u32, u32)>,
 }
 
 impl<'a> Builder<'a> {
@@ -652,6 +658,8 @@ impl<'a> Builder<'a> {
             handler_of: HashMap::new(),
             ref_reach: Vec::new(),
             opt_defaults: HashMap::new(),
+            cellwrite_nodes: HashMap::new(),
+            deferred_calls: Vec::new(),
         };
         b.unprocessed_preds = b.preds.iter().map(|p| p.len()).collect();
         b.cur.insert(START, HashMap::new());
@@ -983,9 +991,29 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The `(kind, attrs)` key of a pending cell-write node, when it is a plain constant.
-    fn pending_const_key(&self, node: u32) -> Option<(String, Vec<Attr>)> {
+    /// The `(kind, attrs)` key of a pending cell-write node, when it is provably a constant.
+    /// A phi whose operands all resolve to one constant is that constant; a phi that mentions
+    /// itself or whose operands disagree falls back to raw-op constant propagation over the
+    /// lifted ops (`reg_const_at`).
+    fn pending_const_key(&self, node: u32, seen: &mut HashSet<u32>) -> Option<(String, Vec<Attr>)> {
         let node = self.g.find(node);
+        if self.g.nodes[node as usize].kind == "phi" {
+            if !seen.insert(node) {
+                return None;
+            }
+            let args = self.g.nodes[node as usize].args.clone();
+            let keys: Vec<Option<(String, Vec<Attr>)>> = args
+                .iter()
+                .map(|&a| self.pending_const_key(a, seen))
+                .collect();
+            if !keys.is_empty() && keys.iter().all(Option::is_some) {
+                let first = keys[0].clone();
+                if keys.iter().all(|k| *k == first) {
+                    return first;
+                }
+            }
+            return self.phi_reg_const(node, seen);
+        }
         let n = &self.g.nodes[node as usize];
         if !n.args.is_empty() || !matches!(n.kind.as_str(), "int" | "float" | "str" | "null") {
             return None;
@@ -996,6 +1024,103 @@ impl<'a> Builder<'a> {
             return None;
         }
         Some((n.kind.clone(), n.attrs.clone()))
+    }
+
+    /// Constant value of a phi's register on entry to its block, by raw-op constant
+    /// propagation. The phi merges the values at the end of its predecessors, so only the
+    /// predecessor join applies: a write to the register inside the phi's own block comes
+    /// after the phi and says nothing about it.
+    fn phi_reg_const(&self, phi: u32, seen: &mut HashSet<u32>) -> Option<(String, Vec<Attr>)> {
+        let (var, block) = {
+            let n = &self.g.nodes[phi as usize];
+            (n.var, n.block)
+        };
+        match var {
+            Some(Var::Reg(r)) => self.reg_const_at_entry(r, block, seen),
+            _ => None,
+        }
+    }
+
+    /// Constant value of `var` at the end of `block` (or just before op `upto`), by raw-op
+    /// constant propagation: the last write (a constant or a `Mov` chain), or a join of
+    /// predecessor values that all agree. `at_entry` asks for the value on entry to `block`,
+    /// which is the join of the predecessors and ignores the block's own writes.
+    fn reg_const_at(
+        &self,
+        var: u32,
+        block: u32,
+        seen: &mut HashSet<(u32, u32, u32, Option<usize>, bool)>,
+        upto: Option<usize>,
+        at_entry: bool,
+    ) -> Option<(String, Vec<Attr>)> {
+        let bidx = block as usize;
+        if bidx >= self.lifted.blocks.len() {
+            return None;
+        }
+        let key = (var, block, 0u32, upto, at_entry);
+        if !seen.insert(key) {
+            return None;
+        }
+        let ops = &self.lifted.blocks[bidx].ops;
+        let indices: Vec<usize> = if at_entry {
+            Vec::new()
+        } else if let Some(u) = upto {
+            (0..u.min(ops.len())).rev().collect()
+        } else {
+            (0..ops.len()).rev().collect()
+        };
+        for j in indices {
+            let op = &ops[j];
+            let (_, defs) = uses_defs(op);
+            if !defs.contains(&var) {
+                continue;
+            }
+            match op {
+                Opcode::Bool { dst, .. }
+                | Opcode::Int { dst, .. }
+                | Opcode::Float { dst, .. }
+                | Opcode::Null { dst }
+                | Opcode::String { dst, .. }
+                    if dst.0 == var =>
+                {
+                    return default_value_key(op, self.code, self.namer, &self.func.regs);
+                }
+                Opcode::Mov { dst, src } if dst.0 == var => {
+                    let mut s2 = seen.clone();
+                    return self.reg_const_at(src.0, block, &mut s2, Some(j), false);
+                }
+                _ => return None,
+            }
+        }
+        let preds = self.preds.get(bidx)?;
+        if preds.is_empty() || preds.iter().any(|&p| p < 0) {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(preds.len());
+        for &p in preds {
+            let mut s2 = seen.clone();
+            keys.push(self.reg_const_at(var, p as u32, &mut s2, None, false));
+        }
+        if keys.iter().any(Option::is_none) {
+            return None;
+        }
+        let first = keys[0].clone();
+        if keys.iter().all(|k| *k == first) {
+            first
+        } else {
+            None
+        }
+    }
+
+    /// Value of `var` on entry to `block` (the phi case): join of predecessor end values.
+    fn reg_const_at_entry(
+        &self,
+        var: u32,
+        block: u32,
+        _seen: &mut HashSet<u32>,
+    ) -> Option<(String, Vec<Attr>)> {
+        let mut rs: HashSet<(u32, u32, u32, Option<usize>, bool)> = HashSet::new();
+        self.reg_const_at(var, block, &mut rs, None, true)
     }
 
     /// Whether `target` occurs in `node`'s argument tree (phis included, bounded).
@@ -1067,16 +1192,19 @@ impl<'a> Builder<'a> {
         findex: usize,
         args: &[u32],
         arg_regs: &[u32],
-    ) -> Vec<u32> {
+    ) -> (Vec<u32>, Vec<(Vec<usize>, HashMap<usize, (String, Vec<Attr>)>, u32, u32, u32)>) {
+        let mut deferred: Vec<(Vec<usize>, HashMap<usize, (String, Vec<Attr>)>, u32, u32, u32)> =
+            Vec::new();
         if arg_regs.is_empty() || arg_regs.len() != args.len() {
-            return args.to_vec();
+            return (args.to_vec(), deferred);
         }
         let defaults = self.optional_defaults(findex);
         if defaults.is_empty() {
-            return args.to_vec();
+            return (args.to_vec(), deferred);
         }
-        // cell index -> (register, ref node, pending node, positions)
-        let mut cells: HashMap<u32, (u32, u32, u32, Vec<usize>)> = HashMap::new();
+        // cell index -> [register, ref node, pending node, positions, {position: expected}]
+        let mut cells: HashMap<u32, (u32, u32, u32, Vec<usize>, HashMap<usize, (String, Vec<Attr>)>)> =
+            HashMap::new();
         for (k, (&arg, &reg)) in args.iter().zip(arg_regs.iter()).enumerate() {
             let _ = reg;
             if !defaults.contains_key(&k) {
@@ -1102,22 +1230,18 @@ impl<'a> Builder<'a> {
             if expected.is_none() {
                 continue;
             }
-            let actual = self.pending_const_key(pending);
-            if actual.as_ref() != expected.as_ref() {
-                continue;
-            }
-            cells
-                .entry(cell)
-                .or_insert_with(|| (cell_reg, found, self.g.find(pending), Vec::new()))
-                .3
-                .push(k);
+            let entry = cells.entry(cell).or_insert_with(|| {
+                (cell_reg, found, pending, Vec::new(), HashMap::new())
+            });
+            entry.3.push(k);
+            entry.4.insert(k, expected.clone().unwrap());
         }
         if cells.is_empty() {
-            return args.to_vec();
+            return (args.to_vec(), deferred);
         }
         let mut out = args.to_vec();
         let null_node = self.g.pure("null", Vec::new(), Vec::new(), false, "");
-        for (_cell, (cell_reg, ref_node, _pending_node, positions)) in cells {
+        for (_cell, (cell_reg, ref_node, pending_node, positions, expected_keys)) in cells {
             // Every argument position that references this cell must qualify, or the reference
             // still flows into the call and the write must stay.
             let mut all_positions: Vec<usize> = args
@@ -1132,6 +1256,15 @@ impl<'a> Builder<'a> {
             if all_positions != sorted_positions {
                 continue;
             }
+            let mut seen = HashSet::new();
+            let actual = self.pending_const_key(pending_node, &mut seen);
+            if positions.iter().any(|k| {
+                actual.as_ref() != expected_keys.get(k)
+            }) {
+                // Not provably the default yet: revisit after the whole function is built.
+                deferred.push((positions, expected_keys, cell_reg, pending_node, ref_node));
+                continue;
+            }
             for &k in &positions {
                 out[k] = null_node;
             }
@@ -1139,7 +1272,126 @@ impl<'a> Builder<'a> {
                 self.cell_pending.remove(&cell_reg);
             }
         }
-        out
+        (out, deferred)
+    }
+
+    /// Record deferred optional-argument candidates against the call node just built.
+    fn defer_optional_args(
+        &mut self,
+        call_node: u32,
+        b: u32,
+        op_index: usize,
+        deferred: Vec<(Vec<usize>, HashMap<usize, (String, Vec<Attr>)>, u32, u32, u32)>,
+    ) {
+        for (positions, expected_keys, cell_reg, pending_node, ref_node) in deferred {
+            self.deferred_calls.push((
+                call_node,
+                b,
+                op_index,
+                positions,
+                expected_keys,
+                cell_reg,
+                pending_node,
+                ref_node,
+            ));
+        }
+    }
+
+    /// Second chance for optional-argument normalisation whose cell value was an unsealed phi
+    /// at the call site: with every block built, phis are resolved, so the pending write's
+    /// value can be compared to the callee's default for real. Rewrites the call argument to
+    /// `null` and splices the cell write out of the memory chain when nothing observes the
+    /// cell.
+    fn finish_optional_args(&mut self) {
+        if self.deferred_calls.is_empty() {
+            return;
+        }
+        let null_node = self.g.pure("null", Vec::new(), Vec::new(), false, "");
+        let deferred = std::mem::take(&mut self.deferred_calls);
+        for (call_node, b, _op_index, positions, expected_keys, cell_reg, pending_node, ref_node) in deferred {
+            let mut seen = HashSet::new();
+            let actual = self.pending_const_key(pending_node, &mut seen);
+            if actual.is_none()
+                || positions
+                    .iter()
+                    .any(|k| actual.as_ref() != expected_keys.get(k))
+            {
+                continue;
+            }
+            let cell = match self.g.nodes[self.g.find(ref_node) as usize]
+                .attrs
+                .first()
+                .and_then(Attr::as_int)
+            {
+                Some(c) => c as u32,
+                None => continue,
+            };
+            let Some(&write) = self.cellwrite_nodes.get(&(b, cell_reg)) else {
+                continue;
+            };
+            let write = self.g.find(write);
+            if self.g.nodes[write as usize].kind != "cellwrite"
+                || self.g.find(self.g.nodes[write as usize].args[1])
+                    != self.g.find(pending_node)
+            {
+                continue;
+            }
+            // The cell must have no other observer: no cellread of it anywhere, and the
+            // reference node may feed only this call's argument positions.
+            if self.g.nodes.iter().any(|n| {
+                n.kind == "cellread" && n.attrs.first().and_then(Attr::as_int) == Some(cell as i64)
+            }) {
+                continue;
+            }
+            let ref_found = self.g.find(ref_node);
+            let mut users: Vec<u32> = Vec::new();
+            for (i, n) in self.g.nodes.iter().enumerate() {
+                if n.args.iter().any(|&a| self.g.find(a) == ref_found) {
+                    users.push(i as u32);
+                }
+            }
+            if users.len() != 1 || users[0] != call_node {
+                continue;
+            }
+            // Rewrite the argument positions (args[0] is the memory chain).
+            for &k in &positions {
+                self.g.nodes[call_node as usize].args[1 + k] = null_node;
+            }
+            // Splice the cell write out of the memory chain: everywhere the write node is
+            // referenced, the memory before the write takes its place.
+            let mem_in = self.g.nodes[write as usize].args[0];
+            // Resolve aliases first (immutable), then mutate (the alias map is not
+            // touched by the splice).
+            let resolved: Vec<u32> = (0..self.g.nodes.len() as u32).map(|i| self.g.find(i)).collect();
+            for n in self.g.nodes.iter_mut() {
+                for a in n.args.iter_mut() {
+                    if resolved[*a as usize] == write {
+                        *a = mem_in;
+                    }
+                }
+            }
+            for m in self.exit_mem.iter_mut() {
+                if let Some(mm) = m {
+                    if self.g.find(*mm) == write {
+                        *mm = mem_in;
+                    }
+                }
+            }
+            for nodes in self.term_nodes.iter_mut() {
+                for nd in nodes.iter_mut() {
+                    if self.g.find(*nd) == write {
+                        *nd = mem_in;
+                    }
+                }
+            }
+            for mems in self.trap_mems.values_mut() {
+                for m in mems.iter_mut() {
+                    if self.g.find(*m) == write {
+                        *m = mem_in;
+                    }
+                }
+            }
+        }
     }
 
     // -- SSA variable access (Braun et al.) -------------------------------------
@@ -1572,7 +1824,8 @@ impl<'a> Builder<'a> {
     fn flush_cell(&mut self, r: u32, b: u32) {
         if let Some(pending) = self.cell_pending.remove(&r) {
             let cell = self.cells[&r];
-            self.effect(b, "cellwrite", vec![Attr::Int(cell as i64)], vec![pending]);
+            let node = self.effect(b, "cellwrite", vec![Attr::Int(cell as i64)], vec![pending]);
+            self.cellwrite_nodes.insert((b, r), node);
         }
     }
 
@@ -3072,7 +3325,7 @@ impl<'a> Builder<'a> {
         let ddesc = self.reg_desc[dst as usize].clone();
         let args = self.call_args(op, b);
         let arg_regs = Self::call_arg_regs(op);
-        let args = self.normalise_optional_args(b, op_index, fun.0, &args, &arg_regs);
+        let (args, deferred) = self.normalise_optional_args(b, op_index, fun.0, &args, &arg_regs);
         let callee = self.namer.function(self.code, fun.0);
         // OUT_ONLY natives: itos/ftos write length through a ref out-param.
         if is_out_only(&callee) && args.len() == 2 {
@@ -3178,6 +3431,7 @@ impl<'a> Builder<'a> {
             }
         }
         let node = self.effect_full(b, "call", callee_attrs(&callee), args, false, &ddesc);
+        self.defer_optional_args(node, b, op_index, deferred);
         self.put(dst, b, node);
         Ok(())
     }
@@ -3344,6 +3598,7 @@ pub fn build(
         builder.process(b)?;
     }
     builder.g.simplify_phis();
+    builder.finish_optional_args();
 
     // Materialise Built.
     let terms: Vec<TermView> = builder
