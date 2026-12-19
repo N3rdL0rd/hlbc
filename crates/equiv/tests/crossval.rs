@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use hlbc::types::{FunPtr, RefFun};
+use hlbc::types::{FunPtr, Function, RefFun};
 use hlbc::{Bytecode, Resolve};
 use hlbc_equiv::{signature, Signer};
 
@@ -230,4 +230,30 @@ fn read_tsv(path: &Path) -> HashMap<usize, Option<String>> {
 #[allow(dead_code)]
 fn _use_resolve(code: &Bytecode, r: RefFun) -> hlbc::types::FunPtr<'_> {
     code.get(r)
+}
+
+/// Find `$Main.f` in a fixture image.
+fn main_f(code: &Bytecode) -> &Function {
+    code.functions()
+        .filter_map(|fp| fp.as_fn())
+        .find(|f| hlbc::index::full_func_name(code, FunPtr::Fun(f)) == "$Main.f")
+        .expect("$Main.f")
+}
+
+/// A parameter with a default is passed as a `Ref` cell: omitting it passes `Null`, writing the
+/// literal default passes a fresh cell holding the constant. Both leave the same value, so the
+/// signatures must agree; a different constant must not.
+#[test]
+fn optional_by_ref_argument_spelled_as_default_is_the_omitted_one() {
+    let spelled = load("OptionalArg.hl");
+    let omitted = load("OptionalArgOmit.hl");
+    let other = load("OptionalArgOther.hl");
+    let mut signer_a = Signer::new(&spelled, true, true);
+    let mut signer_b = Signer::new(&omitted, true, true);
+    let mut signer_c = Signer::new(&other, true, true);
+    let a = signer_a.signature(main_f(&spelled));
+    let b = signer_b.signature(main_f(&omitted));
+    let c = signer_c.signature(main_f(&other));
+    assert_eq!(a.digest, b.digest, "{:?} vs {:?}", a.reason, b.reason);
+    assert_ne!(c.digest, b.digest);
 }

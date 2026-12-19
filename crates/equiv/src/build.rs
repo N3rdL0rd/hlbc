@@ -101,6 +101,70 @@ fn is_float_kind(kind: u8) -> bool {
     FLOAT_KINDS.contains(&kind)
 }
 
+// -- optional by-ref parameters -------------------------------------------------------------
+//
+// A parameter declared with a default (`x:Bool = false`) is passed as a `Ref` cell: a caller
+// that omits it passes `Null`, one that passes the literal default passes a fresh cell holding
+// the constant. The callee's prologue is `JNotNull rP,+2; <const> rX; JAlways +1; Unref rX,rP`.
+// When the incoming reference is read nowhere else, both spellings leave the same value in the
+// callee's value register, so passing `Null` is equivalent to passing a reference to a cell
+// holding exactly the default.
+//
+// Two normalisations apply that fact, both conservative:
+//
+// - `Builder::normalise_optional_refs` rewrites, before cells are traced, a `Ref` whose
+//   destination is used only as the argument of one direct call into a `Null`, when the cell's
+//   last write is the callee's default. The reference register then holds null and the source
+//   register is no longer address-taken, so both spellings build the same graph.
+// - `Builder::normalise_optional_args` does the same at build time for references whose cell
+//   write is still pending, replacing the argument node by `null` and dropping the write when
+//   nothing can observe the cell.
+
+/// The `(kind, attrs)` a constant opcode produces in the value graph, or `None`.
+fn default_value_key(
+    op: &Opcode,
+    code: &Bytecode,
+    namer: &Namer,
+    regs: &[hlbc::types::RefType],
+) -> Option<(String, Vec<Attr>)> {
+    let dst = match op {
+        Opcode::Bool { dst, .. }
+        | Opcode::Int { dst, .. }
+        | Opcode::Float { dst, .. }
+        | Opcode::Null { dst }
+        | Opcode::String { dst, .. } => *dst,
+        _ => return None,
+    };
+    let desc = namer.type_index(code, regs[dst.0 as usize].0);
+    match op {
+        Opcode::Bool { value, .. } => Some((
+            "int".to_string(),
+            vec![Attr::Str(desc.into()), Attr::Int(*value as i64)],
+        )),
+        Opcode::Int { ptr, .. } => {
+            let raw = code.get(*ptr) as i64;
+            let kind = namer.kind_of(code, regs[dst.0 as usize].0);
+            Some((
+                "int".to_string(),
+                vec![Attr::Str(desc.into()), Attr::Int(normal_int(raw, kind))],
+            ))
+        }
+        Opcode::Float { ptr, .. } => {
+            let value = code.get(*ptr);
+            Some((
+                "float".to_string(),
+                vec![Attr::Str(desc.into()), Attr::Str(repr_float(value).into())],
+            ))
+        }
+        Opcode::Null { .. } => Some(("null".to_string(), Vec::new())),
+        Opcode::String { ptr, .. } => {
+            let s = code.get(*ptr).to_string();
+            Some(("str".to_string(), vec![Attr::Str(s.into())]))
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// One node of the value graph.
 #[derive(Debug)]
 pub struct Node {
@@ -512,6 +576,8 @@ struct Builder<'a> {
     handler_of: HashMap<u32, u32>,
     /// block -> cells whose address was taken in it or a block reaching it.
     ref_reach: Vec<HashSet<u32>>,
+    /// findex -> param index -> default constant key for by-ref optional params.
+    opt_defaults: HashMap<usize, HashMap<usize, Option<(String, Vec<Attr>)>>>,
 }
 
 impl<'a> Builder<'a> {
@@ -585,6 +651,7 @@ impl<'a> Builder<'a> {
             processed: HashSet::new(),
             handler_of: HashMap::new(),
             ref_reach: Vec::new(),
+            opt_defaults: HashMap::new(),
         };
         b.unprocessed_preds = b.preds.iter().map(|p| p.len()).collect();
         b.cur.insert(START, HashMap::new());
@@ -605,6 +672,7 @@ impl<'a> Builder<'a> {
                 b.handler_of.insert(block.term.succs[1], block_id as u32);
             }
         }
+        b.normalise_optional_refs();
         b.find_cells();
         b.find_ref_reach();
         b.find_handlers()?;
@@ -673,6 +741,405 @@ impl<'a> Builder<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The argument registers of a direct call opcode (`arg0..` / `args`).
+    fn call_arg_regs(op: &Opcode) -> Vec<u32> {
+        match op {
+            Opcode::CallN { args, .. } => args.iter().map(|r| r.0).collect(),
+            Opcode::Call0 { .. } => Vec::new(),
+            Opcode::Call1 { arg0, .. } => vec![arg0.0],
+            Opcode::Call2 { arg0, arg1, .. } => vec![arg0.0, arg1.0],
+            Opcode::Call3 { arg0, arg1, arg2, .. } => vec![arg0.0, arg1.0, arg2.0],
+            Opcode::Call4 { arg0, arg1, arg2, arg3, .. } => {
+                vec![arg0.0, arg1.0, arg2.0, arg3.0]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Per parameter index, the `(kind, attrs)` of the default constant, when the callee's
+    /// prologue for it is exactly the optional-argument shape and the incoming reference is
+    /// read nowhere else. Memoized per callee.
+    fn optional_defaults(
+        &mut self,
+        findex: usize,
+    ) -> HashMap<usize, Option<(String, Vec<Attr>)>> {
+        if let Some(cached) = self.opt_defaults.get(&findex) {
+            return cached.clone();
+        }
+        let mut result: HashMap<usize, Option<(String, Vec<Attr>)>> = HashMap::new();
+        if let Some(hlbc::types::FunPtr::Fun(target)) = hlbc::index::findex_fun(self.code, findex) {
+            let ops = &target.ops;
+            let nparams = self
+                .code
+                .get(target.t)
+                .get_type_fun()
+                .map(|f| f.args.len())
+                .unwrap_or(0);
+            let op_uses: Vec<(Vec<u32>, Vec<u32>)> = ops.iter().map(uses_defs).collect();
+            for k in 0..nparams.min(target.regs.len()) {
+                let is_ref = matches!(self.code.get(target.regs[k]), Type::Ref(_));
+                if !is_ref {
+                    continue;
+                }
+                for i in 0..ops.len().saturating_sub(3) {
+                    let (jn, konst, ja, un) = (&ops[i], &ops[i + 1], &ops[i + 2], &ops[i + 3]);
+                    let prologue = matches!(
+                        (jn, konst, ja, un),
+                        (
+                            Opcode::JNotNull { reg, offset },
+                            Opcode::Bool { .. } | Opcode::Int { .. } | Opcode::Float { .. }
+                                | Opcode::Null { .. } | Opcode::String { .. },
+                            Opcode::JAlways { .. },
+                            Opcode::Unref { .. },
+                        ) if reg.0 as usize == k
+                            && *offset == 2
+                            && matches!(ja, Opcode::JAlways { offset } if *offset == 1)
+                    );
+                    let unref_ok = match un {
+                        Opcode::Unref { src, dst } => {
+                            src.0 as usize == k
+                                && match konst {
+                                    Opcode::Bool { dst: d, .. }
+                                    | Opcode::Int { dst: d, .. }
+                                    | Opcode::Float { dst: d, .. }
+                                    | Opcode::Null { dst: d }
+                                    | Opcode::String { dst: d, .. } => *d == *dst,
+                                    _ => false,
+                                }
+                        }
+                        _ => false,
+                    };
+                    if !(prologue && unref_ok) {
+                        continue;
+                    }
+                    // The incoming reference may be read only by the guard and the unref. A
+                    // later definition of the register kills the parameter (the compiler
+                    // reuses it, e.g. to pass a fresh reference on), after which its uses are
+                    // of the new value.
+                    let mut live = true;
+                    let mut sound = true;
+                    for (j, (uses, defs)) in op_uses.iter().enumerate() {
+                        if live && uses.contains(&(k as u32)) && j != i && j != i + 3 {
+                            sound = false;
+                            break;
+                        }
+                        if defs.contains(&(k as u32)) {
+                            if j <= i + 3 {
+                                sound = false; // prologue registers must differ from the ref
+                                break;
+                            }
+                            live = false;
+                        }
+                    }
+                    if sound {
+                        result.insert(
+                            k,
+                            default_value_key(konst, self.code, self.namer, &target.regs),
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+        self.opt_defaults.insert(findex, result.clone());
+        result
+    }
+
+    /// Rewrite `Ref dst=rR, src=rC` to `Null dst=rR` when `rR` is used only as arguments of one
+    /// direct call whose every position it fills is a defaulted optional parameter equal to the
+    /// constant last written to `rC`. Runs before `find_cells`, so a source register left with
+    /// no references stays an ordinary SSA register.
+    fn normalise_optional_refs(&mut self) {
+        // Every definition and use of every register, for the single-def/single-use checks.
+        let mut defs_of: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+        let mut uses_of: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+        for (b, block) in self.lifted.blocks.iter().enumerate() {
+            for (j, op) in block.ops.iter().enumerate() {
+                let (u, d) = uses_defs(op);
+                for r in d {
+                    defs_of.entry(r).or_default().push((b, j));
+                }
+                for r in u {
+                    uses_of.entry(r).or_default().push((b, j));
+                }
+            }
+            for &r in &block.term.regs {
+                uses_of.entry(r).or_default().push((b, usize::MAX));
+            }
+        }
+        for b in 0..self.lifted.blocks.len() {
+            for j in 0..self.lifted.blocks[b].ops.len() {
+                let op = self.lifted.blocks[b].ops[j].clone();
+                let (r_r, r_c) = match op {
+                    Opcode::Ref { dst, src } if dst != src => (dst.0, src.0),
+                    _ => continue,
+                };
+                if defs_of.get(&r_r).map(Vec::len) != Some(1) {
+                    continue;
+                }
+                // The reference must be consumed by exactly one call in this block.
+                let mut call_pos: Vec<(usize, usize)> = Vec::new();
+                let mut ok = true;
+                for &(bu, ju) in uses_of.get(&r_r).map(Vec::as_slice).unwrap_or(&[]) {
+                    if bu != b || ju == usize::MAX {
+                        ok = false;
+                        break;
+                    }
+                    let cop = &self.lifted.blocks[b].ops[ju];
+                    if !matches!(
+                        cop,
+                        Opcode::Call0 { .. }
+                            | Opcode::Call1 { .. }
+                            | Opcode::Call2 { .. }
+                            | Opcode::Call3 { .. }
+                            | Opcode::Call4 { .. }
+                            | Opcode::CallN { .. }
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                    let positions: Vec<usize> = Self::call_arg_regs(cop)
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &r)| r == r_r)
+                        .map(|(k, _)| k)
+                        .collect();
+                    if positions.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    call_pos.extend(positions.into_iter().map(|k| (ju, k)));
+                }
+                let unique_calls: HashSet<usize> = call_pos.iter().map(|&(ju, _)| ju).collect();
+                if !ok || unique_calls.len() != 1 {
+                    continue;
+                }
+                let ju = *unique_calls.iter().next().unwrap();
+                if ju <= j {
+                    continue;
+                }
+                let call_op = self.lifted.blocks[b].ops[ju].clone();
+                let findex = match call_op {
+                    Opcode::Call0 { fun, .. }
+                    | Opcode::Call1 { fun, .. }
+                    | Opcode::Call2 { fun, .. }
+                    | Opcode::Call3 { fun, .. }
+                    | Opcode::Call4 { fun, .. }
+                    | Opcode::CallN { fun, .. } => fun.0,
+                    _ => continue,
+                };
+                let defaults = self.optional_defaults(findex);
+                if defaults.is_empty() {
+                    continue;
+                }
+                let mut positions: Vec<usize> =
+                    call_pos.iter().filter(|&&(cj, _)| cj == ju).map(|&(_, k)| k).collect();
+                positions.sort_unstable();
+                positions.dedup();
+                if positions.iter().any(|&k| !defaults.contains_key(&k)) {
+                    continue;
+                }
+                // The cell's content is the last write to rC before the Ref, in this block.
+                let mut const_op: Option<Opcode> = None;
+                for jj in (0..j).rev() {
+                    let (_, d) = uses_defs(&self.lifted.blocks[b].ops[jj]);
+                    if d.contains(&r_c) {
+                        const_op = Some(self.lifted.blocks[b].ops[jj].clone());
+                        break;
+                    }
+                }
+                let Some(konst) = const_op else { continue };
+                let Some(konst_dst) = (match &konst {
+                    Opcode::Bool { dst, .. }
+                    | Opcode::Int { dst, .. }
+                    | Opcode::Float { dst, .. }
+                    | Opcode::Null { dst }
+                    | Opcode::String { dst, .. } => Some(*dst),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                if konst_dst.0 != r_c {
+                    continue;
+                }
+                let Some(key) = default_value_key(&konst, self.code, self.namer, &self.func.regs)
+                else {
+                    continue;
+                };
+                if positions
+                    .iter()
+                    .any(|&k| defaults.get(&k).and_then(|o| o.as_ref()) != Some(&key))
+                {
+                    continue;
+                }
+                // Every use of the reference register is an argument of this call; rewrite the
+                // reference into a null so the call spells the omitted argument.
+                if let Opcode::Ref { dst, .. } = op {
+                    self.lifted.blocks[b].ops[j] = Opcode::Null { dst };
+                }
+            }
+        }
+    }
+
+    /// The `(kind, attrs)` key of a pending cell-write node, when it is a plain constant.
+    fn pending_const_key(&self, node: u32) -> Option<(String, Vec<Attr>)> {
+        let node = self.g.find(node);
+        let n = &self.g.nodes[node as usize];
+        if !n.args.is_empty() || !matches!(n.kind.as_str(), "int" | "float" | "str" | "null") {
+            return None;
+        }
+        if n.kind == "int"
+            && !(n.attrs.len() == 2 && matches!(n.attrs.get(1), Some(Attr::Int(_))))
+        {
+            return None;
+        }
+        Some((n.kind.clone(), n.attrs.clone()))
+    }
+
+    /// Whether `target` occurs in `node`'s argument tree (phis included, bounded).
+    fn reaches(&self, node: u32, target: u32, depth: usize) -> bool {
+        let node = self.g.find(node);
+        if node == target {
+            return true;
+        }
+        let mut seen: HashSet<u32> = HashSet::new();
+        seen.insert(node);
+        let mut stack: Vec<(u32, usize)> = vec![(node, depth)];
+        while let Some((n, d)) = stack.pop() {
+            if d == 0 {
+                continue;
+            }
+            for &a in &self.g.nodes[n as usize].args {
+                let a = self.g.find(a);
+                if a == target {
+                    return true;
+                }
+                if seen.insert(a) {
+                    stack.push((a, d - 1));
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether nothing after `op_index` in block `b` can observe the cell behind `ref_node`:
+    /// no register that can still carry the reference is read, live out, or returned, the cell
+    /// register itself is not read again, and the block is not inside a trap region.
+    fn cell_dead_after(&mut self, b: u32, op_index: usize, ref_node: u32, cell_reg: u32) -> bool {
+        if self.enclosing.contains_key(&b) {
+            return false;
+        }
+        let block = self.lifted.blocks[b as usize].clone();
+        let mut danger: HashSet<u32> = self.live_out[b as usize].clone();
+        danger.extend(block.term.regs.iter().copied());
+        for op in block.ops.iter().skip(op_index + 1) {
+            let (uses, _) = uses_defs(op);
+            danger.extend(uses);
+        }
+        for r in danger {
+            if r == cell_reg {
+                return false;
+            }
+            if self.cells.contains_key(&r) {
+                if let Some(&pending) = self.cell_pending.get(&r) {
+                    if self.reaches(pending, ref_node, 12) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            let value = self.read(Var::Reg(r), b);
+            if self.reaches(value, ref_node, 12) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Replace `ref` arguments that pass exactly a callee's defaulted optional parameter by the
+    /// `null` an omitted argument produces, and drop cell writes nothing can observe.
+    fn normalise_optional_args(
+        &mut self,
+        b: u32,
+        op_index: usize,
+        findex: usize,
+        args: &[u32],
+        arg_regs: &[u32],
+    ) -> Vec<u32> {
+        if arg_regs.is_empty() || arg_regs.len() != args.len() {
+            return args.to_vec();
+        }
+        let defaults = self.optional_defaults(findex);
+        if defaults.is_empty() {
+            return args.to_vec();
+        }
+        // cell index -> (register, ref node, pending node, positions)
+        let mut cells: HashMap<u32, (u32, u32, u32, Vec<usize>)> = HashMap::new();
+        for (k, (&arg, &reg)) in args.iter().zip(arg_regs.iter()).enumerate() {
+            let _ = reg;
+            if !defaults.contains_key(&k) {
+                continue;
+            }
+            let found = self.g.find(arg);
+            if self.g.nodes[found as usize].kind != "ref" {
+                continue;
+            }
+            let cell = match self.g.nodes[found as usize].attrs.first().and_then(Attr::as_int) {
+                Some(c) => c as u32,
+                None => continue,
+            };
+            let Some(&cell_reg) = self.cell_reg.get(&cell) else {
+                continue;
+            };
+            let Some(&pending) = self.cell_pending.get(&cell_reg) else {
+                continue;
+            };
+            let Some(expected) = defaults.get(&k) else {
+                continue;
+            };
+            if expected.is_none() {
+                continue;
+            }
+            let actual = self.pending_const_key(pending);
+            if actual.as_ref() != expected.as_ref() {
+                continue;
+            }
+            cells
+                .entry(cell)
+                .or_insert_with(|| (cell_reg, found, self.g.find(pending), Vec::new()))
+                .3
+                .push(k);
+        }
+        if cells.is_empty() {
+            return args.to_vec();
+        }
+        let mut out = args.to_vec();
+        let null_node = self.g.pure("null", Vec::new(), Vec::new(), false, "");
+        for (_cell, (cell_reg, ref_node, _pending_node, positions)) in cells {
+            // Every argument position that references this cell must qualify, or the reference
+            // still flows into the call and the write must stay.
+            let mut all_positions: Vec<usize> = args
+                .iter()
+                .enumerate()
+                .filter(|(_, &a)| self.g.find(a) == ref_node)
+                .map(|(k, _)| k)
+                .collect();
+            let mut sorted_positions = positions.clone();
+            all_positions.sort_unstable();
+            sorted_positions.sort_unstable();
+            if all_positions != sorted_positions {
+                continue;
+            }
+            for &k in &positions {
+                out[k] = null_node;
+            }
+            if self.cell_dead_after(b, op_index, ref_node, cell_reg) {
+                self.cell_pending.remove(&cell_reg);
+            }
+        }
+        out
     }
 
     // -- SSA variable access (Braun et al.) -------------------------------------
@@ -1821,8 +2288,8 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        for op in &block.ops {
-            self.run_op(op, b)?;
+        for (op_index, op) in block.ops.iter().enumerate() {
+            self.run_op(op, b, op_index)?;
         }
         let term = &block.term;
         let mut nodes: Vec<u32> = Vec::new();
@@ -1917,7 +2384,7 @@ fn is_dynamic_pos_infos(fields: &HashMap<PendingKey, u32>) -> bool {
 
 impl<'a> Builder<'a> {
     /// Port of crashlink `Builder.run_op` — one case per opcode family.
-    fn run_op(&mut self, op: &Opcode, b: u32) -> Result<(), Unsupported> {
+    fn run_op(&mut self, op: &Opcode, b: u32, op_index: usize) -> Result<(), Unsupported> {
         let name = op.name();
         match op {
             Opcode::Mov { dst, src } => {
@@ -2412,7 +2879,7 @@ impl<'a> Builder<'a> {
             | Opcode::Call3 { dst, fun, .. }
             | Opcode::Call4 { dst, fun, .. }
             | Opcode::CallN { dst, fun, .. } => {
-                self.call_op(op, b, dst.0, *fun)?;
+                self.call_op(op, b, op_index, dst.0, *fun)?;
             }
             Opcode::CallMethod { dst, field, args } | Opcode::CallThis { dst, field, args } => {
                 self.call_method_op(op, b, dst.0, *field, args, name == "CallThis")?;
@@ -2601,9 +3068,11 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn call_op(&mut self, op: &Opcode, b: u32, dst: u32, fun: hlbc::types::RefFun) -> Result<(), Unsupported> {
+    fn call_op(&mut self, op: &Opcode, b: u32, op_index: usize, dst: u32, fun: hlbc::types::RefFun) -> Result<(), Unsupported> {
         let ddesc = self.reg_desc[dst as usize].clone();
         let args = self.call_args(op, b);
+        let arg_regs = Self::call_arg_regs(op);
+        let args = self.normalise_optional_args(b, op_index, fun.0, &args, &arg_regs);
         let callee = self.namer.function(self.code, fun.0);
         // OUT_ONLY natives: itos/ftos write length through a ref out-param.
         if is_out_only(&callee) && args.len() == 2 {
