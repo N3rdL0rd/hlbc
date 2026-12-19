@@ -578,6 +578,14 @@ struct Builder<'a> {
     ref_reach: Vec<HashSet<u32>>,
     /// findex -> param index -> default constant key for by-ref optional params.
     opt_defaults: HashMap<usize, HashMap<usize, Option<(String, Vec<Attr>)>>>,
+    /// Memoised `reg_const_at` results, keyed by (var, block, upto, at_entry).
+    /// The propagation is a pure function of the lifted ops, so entries stay
+    /// valid for the whole build. `None` results are cached too.
+    const_cache: std::cell::RefCell<HashMap<(u32, u32, Option<usize>, bool), Option<(String, Vec<Attr>)>>>,
+    /// Per (block, reg): ops that define `reg` with a constant or `Mov`, as
+    /// (op index, source reg for Mov), plus a flag for other defs that make
+    /// `reg_const_at` fail. Used to skip scanning whole blocks per query.
+    last_write_idx: Vec<HashMap<u32, Vec<(usize, i64)>>>,
     /// (block, cell register) -> the cellwrite node most recently emitted for it.
     cellwrite_nodes: HashMap<(u32, u32), u32>,
     /// (call node, block, op index, positions, expected keys, cell register, pending node,
@@ -658,6 +666,8 @@ impl<'a> Builder<'a> {
             handler_of: HashMap::new(),
             ref_reach: Vec::new(),
             opt_defaults: HashMap::new(),
+            const_cache: std::cell::RefCell::new(HashMap::new()),
+            last_write_idx: Vec::new(),
             cellwrite_nodes: HashMap::new(),
             deferred_calls: Vec::new(),
         };
@@ -683,8 +693,40 @@ impl<'a> Builder<'a> {
         b.normalise_optional_refs();
         b.find_cells();
         b.find_ref_reach();
+        b.build_const_index();
         b.find_handlers()?;
         Ok(b)
+    }
+
+    /// Index, per block and register, the ops that can produce a constant or
+    /// move value for it, so `reg_const_at` does not rescan every op of a
+    /// block for every query. Entries are `(op index, src)` where `src` is the
+    /// `Mov` source register, or `-1` for a plain constant opcode.
+    fn build_const_index(&mut self) {
+        self.last_write_idx = self
+            .lifted
+            .blocks
+            .iter()
+            .map(|block| {
+                let mut m: HashMap<u32, Vec<(usize, i64)>> = HashMap::new();
+                for (j, op) in block.ops.iter().enumerate() {
+                    match op {
+                        Opcode::Bool { dst, .. }
+                        | Opcode::Int { dst, .. }
+                        | Opcode::Float { dst, .. }
+                        | Opcode::Null { dst }
+                        | Opcode::String { dst, .. } => {
+                            m.entry(dst.0).or_default().push((j, -1));
+                        }
+                        Opcode::Mov { dst, src } => {
+                            m.entry(dst.0).or_default().push((j, src.0 as i64));
+                        }
+                        _ => {}
+                    }
+                }
+                m
+            })
+            .collect();
     }
 
     // -- setup -----------------------------------------------------------------
@@ -1045,6 +1087,12 @@ impl<'a> Builder<'a> {
     /// constant propagation: the last write (a constant or a `Mov` chain), or a join of
     /// predecessor values that all agree. `at_entry` asks for the value on entry to `block`,
     /// which is the join of the predecessors and ignores the block's own writes.
+    ///
+    /// Results are memoised in `const_cache` (the propagation is a pure function of the
+    /// lifted ops), and the per-block op scan uses `last_write_idx`, so repeated queries
+    /// over the same function are cheap. `seen` is shared down the recursion: it only
+    /// guards against re-entering the same (var, block, upto) key, which a cache hit
+    /// already covers.
     fn reg_const_at(
         &self,
         var: u32,
@@ -1057,49 +1105,120 @@ impl<'a> Builder<'a> {
         if bidx >= self.lifted.blocks.len() {
             return None;
         }
+        let ck = (var, block, upto, at_entry);
+        if let Some(hit) = self.const_cache.borrow().get(&ck) {
+            return hit.clone();
+        }
         let key = (var, block, 0u32, upto, at_entry);
         if !seen.insert(key) {
             return None;
         }
+        let result = self.reg_const_at_inner(var, bidx, seen, upto, at_entry);
+        self.const_cache.borrow_mut().insert(ck, result.clone());
+        result
+    }
+
+    /// Uncached body of `reg_const_at`; see it for semantics.
+    fn reg_const_at_inner(
+        &self,
+        var: u32,
+        bidx: usize,
+        seen: &mut HashSet<(u32, u32, u32, Option<usize>, bool)>,
+        upto: Option<usize>,
+        at_entry: bool,
+    ) -> Option<(String, Vec<Attr>)> {
         let ops = &self.lifted.blocks[bidx].ops;
-        let indices: Vec<usize> = if at_entry {
-            Vec::new()
-        } else if let Some(u) = upto {
-            (0..u.min(ops.len())).rev().collect()
-        } else {
-            (0..ops.len()).rev().collect()
-        };
-        for j in indices {
-            let op = &ops[j];
-            let (_, defs) = uses_defs(op);
-            if !defs.contains(&var) {
-                continue;
+        if at_entry {
+            // Value on entry to `block`: the join of the predecessors, ignoring
+            // this block's own writes.
+            return self.reg_const_at_preds(var, bidx as u32, seen);
+        }
+        // Scan candidate writes newest-first via the index: only constant-producing
+        // ops and Movs can satisfy the query; any other def of `var` ends the scan
+        // as `None`, exactly like the old full scan.
+        let Some(writes) = self.last_write_idx[bidx].get(&var) else {
+            // No constant/Mov def exists; but another op may still define `var`
+            // (a call result, etc.), which the old scan would hit and return None
+            // for — falling through to the predecessor join instead would change
+            // the result. Check for any other def.
+            if ops.iter().any(|op| {
+                let (_, defs) = uses_defs(op);
+                defs.contains(&var)
+            }) {
+                return None;
             }
-            match op {
-                Opcode::Bool { dst, .. }
-                | Opcode::Int { dst, .. }
-                | Opcode::Float { dst, .. }
-                | Opcode::Null { dst }
-                | Opcode::String { dst, .. }
-                    if dst.0 == var =>
-                {
-                    return default_value_key(op, self.code, self.namer, &self.func.regs);
+            return self.reg_const_at_preds(var, bidx as u32, seen);
+        };
+        for &(j, src) in writes.iter().rev() {
+            if let Some(u) = upto {
+                if j >= u {
+                    continue;
                 }
-                Opcode::Mov { dst, src } if dst.0 == var => {
-                    let mut s2 = seen.clone();
-                    return self.reg_const_at(src.0, block, &mut s2, Some(j), false);
+            }
+            let op = &ops[j];
+            if src < 0 {
+                return default_value_key(op, self.code, self.namer, &self.func.regs);
+            }
+            return self.reg_const_at(src as u32, bidx as u32, seen, Some(j), false);
+        }
+        // Only defs before `upto` (or none at all) were skipped; any def at or
+        // after `upto` is invisible to this query. If a non-constant op defines
+        // `var` before `upto`, the old scan would have returned None already via
+        // `writes` — impossible since index lists every const/Mov def, and a
+        // non-const def earlier than the newest matching write would shadow it.
+        // That case is handled below.
+        if let Some(u) = upto {
+            // A non-indexed def of `var` before `upto` that is newer than every
+            // indexed write at-or-before `upto` makes the value non-constant.
+            let newest_indexed = writes
+                .iter()
+                .rev()
+                .find(|&&(j, _)| j < u)
+                .map(|&(j, _)| j);
+            let shadow = ops.iter().enumerate().any(|(j, op)| {
+                if j >= u {
+                    return false;
                 }
-                _ => return None,
+                if let Some(nj) = newest_indexed {
+                    if j < nj {
+                        return false;
+                    }
+                }
+                let (_, defs) = uses_defs(op);
+                defs.contains(&var)
+                    && !matches!(
+                        op,
+                        Opcode::Bool { dst, .. }
+                            | Opcode::Int { dst, .. }
+                            | Opcode::Float { dst, .. }
+                            | Opcode::Null { dst }
+                            | Opcode::String { dst, .. }
+                            | Opcode::Mov { dst, .. }
+                            if dst.0 == var
+                    )
+            });
+            if shadow {
+                return None;
             }
         }
+        self.reg_const_at_preds(var, bidx as u32, seen)
+    }
+
+    /// Predecessor join for `reg_const_at_inner` when no local write applies.
+    fn reg_const_at_preds(
+        &self,
+        var: u32,
+        block: u32,
+        seen: &mut HashSet<(u32, u32, u32, Option<usize>, bool)>,
+    ) -> Option<(String, Vec<Attr>)> {
+        let bidx = block as usize;
         let preds = self.preds.get(bidx)?;
         if preds.is_empty() || preds.iter().any(|&p| p < 0) {
             return None;
         }
         let mut keys = Vec::with_capacity(preds.len());
         for &p in preds {
-            let mut s2 = seen.clone();
-            keys.push(self.reg_const_at(var, p as u32, &mut s2, None, false));
+            keys.push(self.reg_const_at(var, p as u32, seen, None, false));
         }
         if keys.iter().any(Option::is_none) {
             return None;
