@@ -331,6 +331,14 @@ impl<'a> Digester<'a> {
                         enc_hash(&mut b, v);
                     }
                     blake256(&b)
+                } else if kind == "nullchecks" {
+                    // args[0] is the memory chain; the merged null checks
+                    // commute (each only throws the same null-access error),
+                    // so their order is not behaviour.
+                    if children.len() > 2 {
+                        children[1..].sort();
+                    }
+                    self.node_hash(kind, attrs, &children)
                 } else {
                     let is_eq_predbool = kind == "predbool"
                         && attrs.first().and_then(Attr::as_str) == Some("eq");
