@@ -405,6 +405,43 @@ impl Namer {
         Some(self.function(code, proto_findex))
     }
 
+    /// Every function a method call on `obj_type` could run: the proto resolved
+    /// on `obj_type` itself and on every class below it (crashlink's
+    /// `_subclasses` walk used by `devirtualise`, but returning all candidates
+    /// rather than giving up when one differs). `field` is the vtable `pindex`.
+    /// Empty when `obj_type` is not an object type or the method is unknown.
+    pub fn method_impls(&self, code: &Bytecode, obj_type: &Type, field: i32) -> Vec<usize> {
+        let obj = match obj_type {
+            Type::Obj(o) | Type::Struct(o) => o,
+            _ => return Vec::new(),
+        };
+        let defn_tindex = code
+            .types
+            .iter()
+            .position(|t| match t {
+                Type::Obj(o) | Type::Struct(o) => std::ptr::eq(o, obj),
+                _ => false,
+            });
+        let Some(defn_tindex) = defn_tindex else {
+            return Vec::new();
+        };
+        let mut out: Vec<usize> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack = vec![defn_tindex];
+        stack.extend(self.subclasses(code, defn_tindex));
+        while let Some(ti) = stack.pop() {
+            let (Type::Obj(o) | Type::Struct(o)) = &code.types[ti] else {
+                continue;
+            };
+            if let Some(proto) = proto_by_pindex(code, o, field) {
+                if seen.insert(proto.findex.0) {
+                    out.push(proto.findex.0);
+                }
+            }
+        }
+        out
+    }
+
     /// The name a CallMethod/CallThis `field` operand addresses on a receiver
     /// of `obj_type` (crashlink `method`).
     pub fn method(&self, code: &Bytecode, obj_type: &Type, field: i32) -> String {

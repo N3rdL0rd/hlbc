@@ -240,6 +240,15 @@ fn main_f(code: &Bytecode) -> &Function {
         .expect("$Main.f")
 }
 
+/// Find `<Class>.f` in a fixture image whose main class is not `$Main`.
+fn named_f<'a>(code: &'a Bytecode, class: &str) -> &'a Function {
+    let want = format!("${class}.f");
+    code.functions()
+        .filter_map(|fp| fp.as_fn())
+        .find(|f| hlbc::index::full_func_name(code, FunPtr::Fun(f)) == want)
+        .unwrap_or_else(|| panic!("{want}"))
+}
+
 /// A parameter with a default is passed as a `Ref` cell: omitting it passes `Null`, writing the
 /// literal default passes a fresh cell holding the constant. Both leave the same value, so the
 /// signatures must agree; a different constant must not.
@@ -272,6 +281,25 @@ fn optional_by_ref_argument_resolved_through_a_phi() {
     let a = signer_a.signature(main_f(&spelled));
     let b = signer_b.signature(main_f(&omitted));
     let c = signer_c.signature(main_f(&mixed));
+    assert_eq!(a.digest, b.digest, "{:?} vs {:?}", a.reason, b.reason);
+    assert_ne!(c.digest, b.digest);
+}
+
+/// A virtual call (`CallMethod`, not devirtualised because `Sub` overrides `g`) still spells
+/// optional by-ref arguments: when every implementation's prologue guards the parameter with
+/// the same default, spelling the default and omitting it must agree, and another constant
+/// must not. The written cell is dead once the argument becomes `null`.
+#[test]
+fn virtual_optional_by_ref_argument_spelled_as_default_is_the_omitted_one() {
+    let spelled = load("VirtualOptionalArg.hl");
+    let omitted = load("VirtualOptionalArgOmit.hl");
+    let other = load("VirtualOptionalArgOther.hl");
+    let mut signer_a = Signer::new(&spelled, true, true);
+    let mut signer_b = Signer::new(&omitted, true, true);
+    let mut signer_c = Signer::new(&other, true, true);
+    let a = signer_a.signature(named_f(&spelled, "VirtualOptionalArg"));
+    let b = signer_b.signature(named_f(&omitted, "VirtualOptionalArgOmit"));
+    let c = signer_c.signature(named_f(&other, "VirtualOptionalArgOther"));
     assert_eq!(a.digest, b.digest, "{:?} vs {:?}", a.reason, b.reason);
     assert_ne!(c.digest, b.digest);
 }

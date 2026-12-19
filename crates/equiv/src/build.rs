@@ -1312,13 +1312,24 @@ impl<'a> Builder<'a> {
         args: &[u32],
         arg_regs: &[u32],
     ) -> (Vec<u32>, Vec<(Vec<usize>, HashMap<usize, (String, Vec<Attr>)>, u32, u32, u32)>) {
+        let defaults = self.optional_defaults(findex);
+        self.normalise_optional_args_with(b, op_index, args, arg_regs, &defaults)
+    }
+
+    /// `normalise_optional_args` against an already-resolved defaults map
+    /// (parameter index -> default constant key), so virtual calls can pass the
+    /// merge of every implementation's prologue.
+    fn normalise_optional_args_with(
+        &mut self,
+        b: u32,
+        op_index: usize,
+        args: &[u32],
+        arg_regs: &[u32],
+        defaults: &HashMap<usize, Option<(String, Vec<Attr>)>>,
+    ) -> (Vec<u32>, Vec<(Vec<usize>, HashMap<usize, (String, Vec<Attr>)>, u32, u32, u32)>) {
         let mut deferred: Vec<(Vec<usize>, HashMap<usize, (String, Vec<Attr>)>, u32, u32, u32)> =
             Vec::new();
-        if arg_regs.is_empty() || arg_regs.len() != args.len() {
-            return (args.to_vec(), deferred);
-        }
-        let defaults = self.optional_defaults(findex);
-        if defaults.is_empty() {
+        if arg_regs.is_empty() || arg_regs.len() != args.len() || defaults.is_empty() {
             return (args.to_vec(), deferred);
         }
         // cell index -> [register, ref node, pending node, positions, {position: expected}]
@@ -1511,6 +1522,317 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+    }
+
+    /// The cell writes a read of cell `cell` can observe: walk the memory chain
+    /// backwards from `mem`, stopping at the first write of `cell` on each path
+    /// (earlier writes are shadowed for this read). Returns the set of write
+    /// node ids found plus whether a history root (`entrymem`, `excmem`,
+    /// `catchmem`, `undef`) can be reached before any write, meaning the read
+    /// may see the cell's initial content. `writes` holds every `cellwrite`
+    /// node of the cell; nodes of other cells are ordinary effects and the walk
+    /// continues through them.
+    ///
+    /// The walk visits each node once: the first-write set of a node is a pure
+    /// function of the node, and a cycle contributes nothing new (its members'
+    /// writes are reachable through the cycle's entry edges).
+    fn first_cell_writes(
+        &self,
+        mem: u32,
+        writes: &HashSet<u32>,
+    ) -> (HashSet<u32>, bool) {
+        let mut found: HashSet<u32> = HashSet::new();
+        let mut initial = false;
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut stack: Vec<u32> = vec![mem];
+        while let Some(n) = stack.pop() {
+            let f = self.g.find(n);
+            if !seen.insert(f) {
+                continue;
+            }
+            if writes.contains(&f) {
+                found.insert(f);
+                continue;
+            }
+            let node = &self.g.nodes[f as usize];
+            match node.kind.as_str() {
+                "entrymem" | "excmem" | "catchmem" | "undef" => initial = true,
+                "phi" => {
+                    if node.var == Some(Var::Mem) {
+                        stack.extend(node.args.iter().copied());
+                    } else {
+                        // A non-memory phi cannot sit on the memory chain; if
+                        // one does, its operands are values we cannot order —
+                        // treat the read as possibly initial.
+                        initial = true;
+                    }
+                }
+                _ => {
+                    if node.args.is_empty() {
+                        initial = true;
+                    } else {
+                        stack.push(node.args[0]);
+                    }
+                }
+            }
+        }
+        (found, initial)
+    }
+
+    /// Splice memory-chain nodes out: everywhere `drops` maps a node to the
+    /// memory before it, that memory takes its place. `drops` keys and values
+    /// are canonical node ids; a dropped node's own input may be another
+    /// dropped node, so inputs are chased first.
+    fn splice_mem_nodes(&mut self, drops: &HashMap<u32, u32>) {
+        if drops.is_empty() {
+            return;
+        }
+        let mut final_mem: HashMap<u32, u32> = HashMap::with_capacity(drops.len());
+        for &w in drops.keys() {
+            let mut m = self.g.find(self.g.nodes[w as usize].args[0]);
+            let mut guard = 0usize;
+            while let Some(&n) = drops.get(&m) {
+                let Some(&prev) = self.g.nodes[n as usize].args.first() else {
+                    break;
+                };
+                m = self.g.find(prev);
+                guard += 1;
+                if guard > drops.len() {
+                    break;
+                }
+            }
+            final_mem.insert(w, m);
+        }
+        let resolved: Vec<u32> = (0..self.g.nodes.len() as u32).map(|i| self.g.find(i)).collect();
+        for n in self.g.nodes.iter_mut() {
+            for a in n.args.iter_mut() {
+                if let Some(&m) = final_mem.get(&resolved[*a as usize]) {
+                    *a = m;
+                }
+            }
+        }
+        for m in self.exit_mem.iter_mut() {
+            if let Some(mm) = m {
+                if let Some(&r) = final_mem.get(&self.g.find(*mm)) {
+                    *mm = r;
+                }
+            }
+        }
+        for nodes in self.term_nodes.iter_mut() {
+            for nd in nodes.iter_mut() {
+                if let Some(&r) = final_mem.get(&self.g.find(*nd)) {
+                    *nd = r;
+                }
+            }
+        }
+        for mems in self.trap_mems.values_mut() {
+            for m in mems.iter_mut() {
+                if let Some(&r) = final_mem.get(&self.g.find(*m)) {
+                    *m = r;
+                }
+            }
+        }
+    }
+
+    /// Dead cell-write elimination and read-after-write collapse.
+    ///
+    /// A `cellwrite` is observable only through a later read of the same cell:
+    /// a `cellread`, an `Unref` load, or a `ref` handed to a call (the callee
+    /// may read the cell). For every observer, the first write of its cell on
+    /// each memory path is what it sees; a write no observer can see is spliced
+    /// out of the memory chain, and a `cellread`/`Unref` load whose every path
+    /// sees one single write reads that write's value directly — the same value
+    /// a function that kept the cell in a register produces.
+    ///
+    /// A `ref` node used by anything but a call-like effect (`call`,
+    /// `callmethod`, `callclosure`) or an `Unref` load escapes the cell:
+    /// stored into an object, returned, merged by a phi, written through by
+    /// `Setref` — and keeps every write of that cell. Writes are only dropped,
+    /// never reordered, and reads are only aliased when the written value is a
+    /// real (materialised) node, so no effect order or thrown check changes.
+    fn normalise_dead_cells(&mut self) {
+        // Pass 1: index writes, reads, refs and unref loads per cell.
+        let mut writes: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut cell_reads: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut unref_loads: Vec<(u32, u32, u32)> = Vec::new(); // (node, cell, mem)
+        let mut ref_cells: HashMap<u32, u32> = HashMap::new(); // ref node -> cell
+        for (i, n) in self.g.nodes.iter().enumerate() {
+            let id = i as u32;
+            match n.kind.as_str() {
+                "cellwrite" | "cellread" | "ref" => {
+                    if let Some(c) = n.attrs.first().and_then(Attr::as_int) {
+                        match n.kind.as_str() {
+                            "cellwrite" => writes.entry(c as u32).or_default().push(id),
+                            "cellread" => {
+                                if let Some(&m) = n.args.first() {
+                                    cell_reads.entry(c as u32).or_default().push(id);
+                                    let _ = m;
+                                }
+                            }
+                            _ => {
+                                ref_cells.insert(id, c as u32);
+                            }
+                        };
+                    }
+                }
+                "load" => {
+                    if n.attrs.first().and_then(Attr::as_str) == Some("Unref") && n.args.len() >= 2
+                    {
+                        let rv = self.g.find(n.args[0]);
+                        if self.g.nodes[rv as usize].kind == "ref" {
+                            if let Some(c) = self.g.nodes[rv as usize]
+                                .attrs
+                                .first()
+                                .and_then(Attr::as_int)
+                            {
+                                unref_loads.push((id, c as u32, n.args[1]));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if writes.is_empty() {
+            return;
+        }
+        // cellread mem operands (args[0]) — collected here to keep the scan above simple.
+        let mut read_mems: HashMap<u32, Vec<(u32, u32)>> = HashMap::new(); // cell -> [(node, mem)]
+        for (cell, nodes) in &cell_reads {
+            for &r in nodes {
+                let m = self.g.nodes[r as usize].args[0];
+                read_mems.entry(*cell).or_default().push((r, m));
+            }
+        }
+        // Pass 2: users of each `ref` node. Call-like users observe the cell at
+        // their memory input; anything else escapes the cell entirely.
+        let unref_set: HashSet<u32> = unref_loads.iter().map(|&(n, _, _)| n).collect();
+        let mut ref_users: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut ref_in_roots: HashSet<u32> = HashSet::new();
+        for (i, n) in self.g.nodes.iter().enumerate() {
+            for &a in &n.args {
+                let f = self.g.find(a);
+                if ref_cells.contains_key(&f) {
+                    ref_users.entry(f).or_default().push(i as u32);
+                }
+            }
+        }
+        let mut check_root = |x: u32, ref_cells: &HashMap<u32, u32>, ref_in_roots: &mut HashSet<u32>| {
+            let f = self.g.find(x);
+            if ref_cells.contains_key(&f) {
+                ref_in_roots.insert(f);
+            }
+        };
+        for &m in &self.exit_mem {
+            if let Some(mm) = m {
+                check_root(mm, &ref_cells, &mut ref_in_roots);
+            }
+        }
+        for nodes in &self.term_nodes {
+            for &nd in nodes {
+                check_root(nd, &ref_cells, &mut ref_in_roots);
+            }
+        }
+        for mems in self.trap_mems.values() {
+            for &m in mems {
+                check_root(m, &ref_cells, &mut ref_in_roots);
+            }
+        }
+        let mut call_obs: HashMap<u32, Vec<u32>> = HashMap::new(); // cell -> mems
+        let mut escape: HashSet<u32> = HashSet::new();
+        for (&rn, cell) in &ref_cells {
+            let c = *cell;
+            if ref_in_roots.contains(&rn) {
+                escape.insert(c);
+                continue;
+            }
+            for &u in ref_users.get(&rn).map(Vec::as_slice).unwrap_or(&[]) {
+                if unref_set.contains(&u) {
+                    continue; // handled as an Unref observer below
+                }
+                let un = &self.g.nodes[u as usize];
+                match un.kind.as_str() {
+                    "call" | "callmethod" | "callclosure" => {
+                        if let Some(&m) = un.args.first() {
+                            call_obs.entry(c).or_default().push(m);
+                        } else {
+                            escape.insert(c);
+                        }
+                    }
+                    _ => {
+                        escape.insert(c);
+                    }
+                }
+            }
+        }
+        // Pass 3: per cell, find dead writes and collapsible reads.
+        let mut aliases: Vec<(u32, u32)> = Vec::new();
+        let mut drops: HashMap<u32, u32> = HashMap::new(); // write node -> mem in
+        for (&cell, wlist) in &writes {
+            if escape.contains(&cell) {
+                continue;
+            }
+            let wc: HashSet<u32> = wlist.iter().copied().collect();
+            let mut alive: HashSet<u32> = HashSet::new();
+            // Whether a write's stored value can stand in for a read of it:
+            // pending (unmaterialised) objects must not be pulled into the
+            // graph by an alias.
+            let usable = |w: u32| -> Option<u32> {
+                let v = self.g.find(self.g.nodes[w as usize].args[1]);
+                if self.pending.contains_key(&v) {
+                    None
+                } else {
+                    Some(v)
+                }
+            };
+            // cellread observers: alias when every path sees exactly one write.
+            if let Some(reads) = read_mems.get(&cell) {
+                for &(rnode, mem) in reads {
+                    let (found, initial) = self.first_cell_writes(mem, &wc);
+                    if !initial && found.len() == 1 {
+                        let w = *found.iter().next().unwrap();
+                        if let Some(v) = usable(w) {
+                            aliases.push((rnode, v));
+                            continue;
+                        }
+                    }
+                    alive.extend(found);
+                }
+            }
+            // Unref-load observers: same collapse through the reference.
+            for &(unode, c, mem) in &unref_loads {
+                if c != cell {
+                    continue;
+                }
+                let (found, initial) = self.first_cell_writes(mem, &wc);
+                if !initial && found.len() == 1 {
+                    let w = *found.iter().next().unwrap();
+                    if let Some(v) = usable(w) {
+                        aliases.push((unode, v));
+                        continue;
+                    }
+                }
+                alive.extend(found);
+            }
+            // Calls receiving a ref to the cell observe its current content.
+            if let Some(mems) = call_obs.get(&cell) {
+                for &m in mems {
+                    let (found, _) = self.first_cell_writes(m, &wc);
+                    alive.extend(found);
+                }
+            }
+            for &w in wlist {
+                if !alive.contains(&w) {
+                    drops.insert(w, self.g.nodes[w as usize].args[0]);
+                }
+            }
+        }
+        // Apply: alias collapsed reads first so the write scan below sees the
+        // final graph, then splice dead writes out of the memory chain.
+        for (r, v) in aliases {
+            self.g.alias(r, v);
+        }
+        self.splice_mem_nodes(&drops);
     }
 
     // -- SSA variable access (Braun et al.) -------------------------------------
@@ -3254,7 +3576,7 @@ impl<'a> Builder<'a> {
                 self.call_op(op, b, op_index, dst.0, *fun)?;
             }
             Opcode::CallMethod { dst, field, args } | Opcode::CallThis { dst, field, args } => {
-                self.call_method_op(op, b, dst.0, *field, args, name == "CallThis")?;
+                self.call_method_op(op, b, op_index, dst.0, *field, args, name == "CallThis")?;
             }
             Opcode::CallClosure { dst, fun, args } => {
                 let ddesc = self.reg_desc[dst.0 as usize].clone();
@@ -3555,16 +3877,40 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn call_method_op(&mut self, _op: &Opcode, b: u32, dst: u32, field: hlbc::types::RefField, args_regs: &[hlbc::types::Reg], is_this: bool) -> Result<(), Unsupported> {
+    fn call_method_op(&mut self, _op: &Opcode, b: u32, op_index: usize, dst: u32, field: hlbc::types::RefField, args_regs: &[hlbc::types::Reg], is_this: bool) -> Result<(), Unsupported> {
         let ddesc = self.reg_desc[dst as usize].clone();
+        let arg_regs: Vec<u32> = args_regs.iter().map(|r| r.0).collect();
         let mut args: Vec<u32> = args_regs.iter().map(|r| self.reg(r.0, b, false)).collect();
         if is_this {
             args.insert(0, self.reg(0, b, false));
         }
+        let arg_regs_full: Vec<u32> = if is_this {
+            let mut v = vec![0u32];
+            v.extend(arg_regs.iter().copied());
+            v
+        } else {
+            arg_regs.clone()
+        };
         let obj_reg = if is_this { 0 } else { args_regs.first().map(|r| r.0).unwrap_or(0) };
         if !is_this {
             self.guard(b, args[0]);
         }
+        // Resolve the receiver type and every implementation *before* any
+        // mutable call: `type_of` borrows `self`, and `method_impls` locates the
+        // type by pointer identity inside `code.types`, so the `&Type` must stay
+        // the one borrowed from the image (never a clone).
+        let impls: Vec<usize> = {
+            let oty = self.type_of(obj_reg);
+            let direct = self.namer.devirtualise(self.code, oty, field.0 as i32);
+            let _ = direct;
+            self.namer.method_impls(self.code, oty, field.0 as i32)
+        };
+        let mut default_maps: Vec<HashMap<usize, Option<(String, Vec<Attr>)>>> = Vec::new();
+        for findex in &impls {
+            default_maps.push(self.optional_defaults(*findex));
+        }
+        let merged = merge_optional_defaults(&default_maps);
+        let (args, deferred) = self.normalise_optional_args_with(b, op_index, &args, &arg_regs_full, &merged);
         let oty = self.type_of(obj_reg);
         let direct = self.namer.devirtualise(self.code, oty, field.0 as i32);
         let node = if let Some(direct) = direct {
@@ -3581,9 +3927,35 @@ impl<'a> Builder<'a> {
                 &ddesc,
             )
         };
+        self.defer_optional_args(node, b, op_index, deferred);
         self.put(dst, b, node);
         Ok(())
     }
+}
+
+/// The optional-argument defaults every candidate implementation agrees on:
+/// a parameter position qualifies only when each map has the same default key
+/// there. Used for virtual calls, where the receiver's dynamic type decides
+/// which prologue actually runs; for a devirtualised call the impl list holds
+/// a single function and this is just its defaults.
+fn merge_optional_defaults(
+    maps: &[HashMap<usize, Option<(String, Vec<Attr>)>>],
+) -> HashMap<usize, Option<(String, Vec<Attr>)>> {
+    let mut out: HashMap<usize, Option<(String, Vec<Attr>)>> = HashMap::new();
+    if maps.is_empty() {
+        return out;
+    }
+    let keys: HashSet<usize> = maps.iter().flat_map(|m| m.keys().copied()).collect();
+    'outer: for k in keys {
+        let Some(first) = maps[0].get(&k) else { continue };
+        for m in &maps[1..] {
+            if m.get(&k) != Some(first) {
+                continue 'outer;
+            }
+        }
+        out.insert(k, first.clone());
+    }
+    out
 }
 
 fn callee_attrs(callee: &[String]) -> Vec<Attr> {
@@ -3718,6 +4090,7 @@ pub fn build(
     }
     builder.g.simplify_phis();
     builder.finish_optional_args();
+    builder.normalise_dead_cells();
 
     // Materialise Built.
     let terms: Vec<TermView> = builder
