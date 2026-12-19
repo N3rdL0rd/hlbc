@@ -1607,13 +1607,14 @@ impl OpTermKey {
     }
 
     fn of(block: &Block) -> Self {
-        let mut ops = Vec::with_capacity(block.ops.len());
-        for op in &block.ops {
-            let mut buf = Vec::new();
-            // Vec<u8> writes cannot fail.
-            let _ = op.write(&mut buf);
-            ops.push(buf);
-        }
+        // Debug formatting covers every field (the opcode `write` encoding
+        // skips `InlineBool`, which would make `Bool true`/`Bool false`
+        // blocks compare equal).
+        let ops: Vec<Vec<u8>> = block
+            .ops
+            .iter()
+            .map(|op| format!("{op:?}").into_bytes())
+            .collect();
         OpTermKey {
             ops,
             kind: block.term.kind,
