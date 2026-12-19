@@ -232,12 +232,56 @@ fn _use_resolve(code: &Bytecode, r: RefFun) -> hlbc::types::FunPtr<'_> {
     code.get(r)
 }
 
-/// Find `$Main.f` in a fixture image.
-fn main_f(code: &Bytecode) -> &Function {
+/// Find `$Main.<name>` in a fixture image.
+fn main_named<'a>(code: &'a Bytecode, name: &str) -> &'a Function {
+    let want = format!("$Main.{name}");
     code.functions()
         .filter_map(|fp| fp.as_fn())
-        .find(|f| hlbc::index::full_func_name(code, FunPtr::Fun(f)) == "$Main.f")
-        .expect("$Main.f")
+        .find(|f| hlbc::index::full_func_name(code, FunPtr::Fun(f)) == want)
+        .unwrap_or_else(|| panic!("{want}"))
+}
+
+/// Find `$Main.f` in a fixture image.
+fn main_f(code: &Bytecode) -> &Function {
+    main_named(code, "f")
+}
+
+fn sig_of(code: &Bytecode, name: &str) -> Option<String> {
+    let fun = main_named(code, name);
+    signature(code, fun, true, true).digest
+}
+
+/// `SafeCast` of the null constant is null for every (dynamic) source and
+/// target type — `hl_dyn_cast*` returns the null result before any type
+/// check — so two spellings whose only difference is the cast's static
+/// source type must agree.
+#[test]
+fn safecast_of_null_ignores_the_source_type() {
+    let code = load("Casts.hl");
+    let a = sig_of(&code, "castNullA");
+    let b = sig_of(&code, "castNullB");
+    assert!(a.is_some() && a == b, "{a:?} vs {b:?}");
+}
+
+/// A `SafeCast` of a live value still checks the destination type: an
+/// `Array<Box>` and a `Dynamic` source must not be merged.
+#[test]
+fn safecast_of_a_live_value_still_checks() {
+    let code = load("Casts.hl");
+    let a = sig_of(&code, "castLiveA");
+    let b = sig_of(&code, "castLiveB");
+    assert!(a.is_some() && b.is_some() && a != b, "{a:?} vs {b:?}");
+}
+
+/// Consecutive null checks commute: each only throws the same null-access
+/// error and has no other effect, so two field reads whose checks come out
+/// in the opposite order must agree.
+#[test]
+fn consecutive_null_checks_commute() {
+    let code = load("Casts.hl");
+    let a = sig_of(&code, "ncA");
+    let b = sig_of(&code, "ncB");
+    assert!(a.is_some() && a == b, "{a:?} vs {b:?}");
 }
 
 /// Find `<Class>.f` in a fixture image whose main class is not `$Main`.

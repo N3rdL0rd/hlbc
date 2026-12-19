@@ -188,6 +188,8 @@ pub struct Graph {
     consed: HashMap<(String, String, Vec<u32>), u32>,
     /// node id -> target id, for aliases (phi that always takes one value).
     alias: HashMap<u32, u32>,
+    /// Kinds created through `pure` (shared, non-effect nodes).
+    pure_kinds: HashSet<String>,
 }
 
 impl Graph {
@@ -196,6 +198,7 @@ impl Graph {
             nodes: Vec::new(),
             consed: HashMap::new(),
             alias: HashMap::new(),
+            pure_kinds: HashSet::new(),
         }
     }
 
@@ -234,9 +237,39 @@ impl Graph {
         if let Some(&id) = self.consed.get(&key) {
             return id;
         }
+        self.pure_kinds.insert(kind.to_string());
         let id = self.new_node(kind, attrs, arg_ids, nonnull, ty);
         self.consed.insert(key, id);
         id
+    }
+
+    /// Replace, inside every pure node's argument list, references to
+    /// `nullcheck`/`nullchecks` effect nodes by the memory chain those effects
+    /// were appended to. Null checks are not memory effects: a pure node's
+    /// memory argument only orders it against stores and calls, so which side
+    /// of a pending check it was built on carries no behaviour. Without this,
+    /// the deferred emission of `guard` would make a load's memory argument
+    /// depend on whether an unrelated materialisation happened to flush the
+    /// pending checks first.
+    pub fn strip_nullchecks_from_pure(&mut self) {
+        for i in 0..self.nodes.len() {
+            // `phi` merges are included: a memory phi's arguments are chain
+            // tails, and a value phi can never hold a check result, so the
+            // same "checks are not memory" rule applies.
+            if self.nodes[i].kind != "phi" && !self.pure_kinds.contains(&self.nodes[i].kind) {
+                continue;
+            }
+            for j in 0..self.nodes[i].args.len() {
+                let mut a = self.find(self.nodes[i].args[j]);
+                while matches!(
+                    self.nodes[a as usize].kind.as_str(),
+                    "nullcheck" | "nullchecks"
+                ) {
+                    a = self.find(self.nodes[a as usize].args[0]);
+                }
+                self.nodes[i].args[j] = a;
+            }
+        }
     }
 
     /// A unique effect node: never shared.
@@ -367,6 +400,31 @@ fn is_out_only(callee: &[String]) -> bool {
 /// `ArrayBytes_` ones. crashlink `ARRAY_LENGTH_FIELDS`.
 fn is_array_length_field(desc: &str) -> bool {
     desc == "obj:hl.types.ArrayObj" || desc.starts_with("obj:hl.types.ArrayBytes_")
+}
+
+/// Kinds `hl_is_dynamic` accepts (plus `HNULL`, kind 19): values represented
+/// as a pointer/vdynamic, for which a null check short-circuits before any
+/// type test. crashlink kind numbering: DYN=9 FUN=10 OBJ=11 ARRAY=12
+/// VIRTUAL=15 DYNOBJ=16 ABSTRACT=17 ENUM=18 NULL=19.
+fn is_dynamic_kind(kind: u8) -> bool {
+    matches!(kind, 9 | 10 | 11 | 12 | 15 | 16 | 17 | 18 | 19)
+}
+
+/// `sdesc` is `Null(<num>)` and `dst_kind` is a numeric kind: a `SafeCast`
+/// between them cannot throw (`hl_dyn_cast*` recurse on the static nullable
+/// payload type and never reach `invalid_cast`).
+fn null_num_to_num(sdesc: &str, dst_kind: u8) -> bool {
+    if !(is_int_kind(dst_kind) || is_float_kind(dst_kind)) {
+        return false;
+    }
+    let Some(inner) = sdesc.strip_prefix("Null(").and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    // The inner descriptor must itself be a numeric type.
+    matches!(
+        inner,
+        "I32" | "I64" | "U8" | "U16" | "F32" | "F64" | "Bool"
+    )
 }
 
 /// `haxe.PosInfos` value, as the compiler builds it for an omitted `?pos`.
@@ -1835,6 +1893,102 @@ impl<'a> Builder<'a> {
         self.splice_mem_nodes(&drops);
     }
 
+    /// Merge each maximal run of consecutive `nullcheck` effects on a block's
+    /// memory chain into one `nullchecks` effect.
+    ///
+    /// Every check only throws the same null-access error and has no other
+    /// effect, so a run throws iff any checked value is null, regardless of
+    /// order; the digest ignores the operand order of `nullchecks`. Runs must
+    /// be truly adjacent on the chain — an effect between two checks keeps
+    /// them apart, because that effect may observe or throw first.
+    ///
+    /// Must run after `strip_nullchecks_from_pure`, so the only remaining
+    /// references to the run's nodes are the chain itself, `exit_mem` and
+    /// `trap_mems`.
+    fn merge_nullcheck_runs(&mut self) {
+        for b in 0..self.nblocks {
+            let Some(tail) = self.exit_mem[b] else { continue };
+            // Walk the chain backwards from the tail to the entry.
+            let mut chain: Vec<u32> = Vec::new();
+            let mut cur = tail;
+            loop {
+                let node = self.g.find(cur);
+                chain.push(node);
+                let kind = self.g.nodes[node as usize].kind.as_str();
+                if kind == "entrymem" || self.g.pure_kinds.contains(kind) || kind == "phi" {
+                    break;
+                }
+                let mem = self.g.nodes[node as usize].args.first().copied().unwrap_or(u32::MAX);
+                if mem == u32::MAX {
+                    break;
+                }
+                cur = mem;
+            }
+            chain.reverse();
+            // chain[0] is entrymem/a phi; effects follow. Find runs of
+            // consecutive "nullcheck" nodes among the effect suffix.
+            let mut i = 0;
+            while i < chain.len() {
+                if self.g.nodes[chain[i] as usize].kind != "nullcheck" {
+                    i += 1;
+                    continue;
+                }
+                let mut j = i;
+                while j < chain.len()
+                    && self.g.nodes[chain[j] as usize].kind == "nullcheck"
+                {
+                    j += 1;
+                }
+                if j - i > 1 {
+                    let run = &chain[i..j];
+                    let pre = self.g.nodes[run[0] as usize].args[0];
+                    let mut margs = vec![pre];
+                    for &n in run {
+                        // nullcheck args are [mem, value]; keep the value.
+                        margs.extend_from_slice(&self.g.nodes[n as usize].args[1..]);
+                    }
+                    let merged = self
+                        .g
+                        .effect("nullchecks", Vec::new(), margs, false, "");
+                    // Rewire the node after the run (or the block tail).
+                    if j < chain.len() {
+                        let succ = chain[j];
+                        let last = run[run.len() - 1];
+                        let resolved: Vec<u32> = self
+                            .g
+                            .nodes[succ as usize]
+                            .args
+                            .iter()
+                            .map(|&a| self.g.find(a))
+                            .collect();
+                        for (a, r) in self.g.nodes[succ as usize]
+                            .args
+                            .iter_mut()
+                            .zip(resolved)
+                        {
+                            if r == last {
+                                *a = merged;
+                            }
+                        }
+                    } else {
+                        self.exit_mem[b] = Some(merged);
+                    }
+                    // trap_mems snapshots pointing at the run's last node now
+                    // point at the merged effect (mid-run nodes are never
+                    // tails: the next check follows immediately).
+                    for mems in self.trap_mems.values_mut() {
+                        for m in mems.iter_mut() {
+                            if self.g.find(*m) == run[run.len() - 1] {
+                                *m = merged;
+                            }
+                        }
+                    }
+                }
+                i = j;
+            }
+        }
+    }
+
     // -- SSA variable access (Braun et al.) -------------------------------------
 
     fn write(&mut self, var: Var, block: u32, node: u32) {
@@ -2335,6 +2489,7 @@ impl<'a> Builder<'a> {
         let f = self.g.find(node);
         self.facts.insert(f);
     }
+
 
     fn const_int(&mut self, node: u32) -> Option<i64> {
         let node = self.g.find(node);
@@ -3282,17 +3437,51 @@ impl<'a> Builder<'a> {
                 let ddesc = self.reg_desc[dst_reg].clone();
                 let sv = self.reg(src.0, b, false);
                 let inner = self.g.find(sv);
-                let node = if sdesc == ddesc {
+                // `UnsafeCast` compiles to a bare register move in the JIT
+                // (`case OUnsafeCast: op_mov`): it never checks and never
+                // converts, so the destination register holds the source
+                // value unchanged. The static types that differ live on the
+                // registers, not on the value.
+                let node = if matches!(op, Opcode::UnsafeCast { .. }) {
+                    sv
+                } else if sdesc == ddesc {
                     sv
                 } else if self.g.nodes[inner as usize].kind == "ToDyn"
                     && self.g.nodes[inner as usize].attrs.first().and_then(|a| a.as_str()) == Some(ddesc.as_str())
                 {
                     self.g.nodes[inner as usize].args[0]
-                } else if matches!(op, Opcode::UnsafeCast { .. }) || !self.strict {
+                } else if self.g.nodes[inner as usize].kind == "null"
+                    && is_dynamic_kind(self.reg_kind[src_reg])
+                    && is_dynamic_kind(self.reg_kind[dst_reg])
+                {
+                    // `SafeCast` of the null constant yields null for every
+                    // (dynamic) source and target type: `hl_dyn_cast*`
+                    // returns the null result before any type check. This
+                    // holds in relaxed mode too, where the cast cannot throw
+                    // by assumption.
+                    sv
+                } else if !self.strict {
                     self.g.pure(
                         "cast",
                         vec![
                             Attr::Str(name.into()),
+                            Attr::Str(sdesc.clone().into()),
+                            Attr::Str(ddesc.clone().into()),
+                        ],
+                        vec![sv],
+                        false,
+                        &ddesc,
+                    )
+                } else if null_num_to_num(&sdesc, self.reg_kind[dst_reg]) {
+                    // `SafeCast` from `Null(<num>)` to a numeric type cannot
+                    // throw: `hl_dyn_casti/i64/f/d` recurse on the static
+                    // `tparam` and bottom out in the numeric case, reading
+                    // the payload (null -> 0) without `invalid_cast`. With no
+                    // observable effect it is a pure, consed node, so two
+                    // spellings of the same check merge.
+                    self.g.pure(
+                        "safecast",
+                        vec![
                             Attr::Str(sdesc.clone().into()),
                             Attr::Str(ddesc.clone().into()),
                         ],
@@ -4091,6 +4280,8 @@ pub fn build(
     builder.g.simplify_phis();
     builder.finish_optional_args();
     builder.normalise_dead_cells();
+    builder.g.strip_nullchecks_from_pure();
+    builder.merge_nullcheck_runs();
 
     // Materialise Built.
     let terms: Vec<TermView> = builder
