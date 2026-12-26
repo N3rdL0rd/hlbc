@@ -14,7 +14,7 @@ pub(crate) use info::*;
 pub(crate) use inspector::*;
 #[cfg(feature = "search")]
 pub(crate) use search::*;
-#[cfg(feature = "examples")]
+#[cfg(all(feature = "examples", gui_examples))]
 pub(crate) use source::*;
 pub(crate) use strings::*;
 
@@ -32,7 +32,7 @@ mod info;
 mod inspector;
 #[cfg(feature = "search")]
 mod search;
-#[cfg(feature = "examples")]
+#[cfg(all(feature = "examples", gui_examples))]
 mod source;
 mod strings;
 

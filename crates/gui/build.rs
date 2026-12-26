@@ -4,31 +4,55 @@ use std::{env, process};
 fn main() {
     #[cfg(feature = "examples")]
     {
-        let out = env::var_os("OUT_DIR").unwrap();
-        let out = Path::new(&out);
-        let examples = Path::new("examples");
+        println!("cargo:rustc-check-cfg=cfg(gui_examples)");
 
-        println!("Compiling examples ...");
-        for example in ["Basic", "BranchExpr"] {
-            let src_file = Path::new(example).with_extension("hx");
-            let source = examples.join(example).with_extension("hx");
-            let dest = out.join(example).with_extension("hl");
-            let src_path = source.display();
-            println!("cargo:rerun-if-changed={src_path}");
-
-            assert!(process::Command::new("haxe")
-                .current_dir(examples)
-                .arg("-hl")
-                .arg(&dest)
-                .arg("-main")
-                .arg(&src_file)
-                .status()
-                .unwrap()
-                .success());
+        if build_examples() {
+            println!("cargo:rustc-cfg=gui_examples");
         }
     }
 
     add_windows_icon();
+}
+
+#[cfg(feature = "examples")]
+fn build_examples() -> bool {
+    let out = env::var_os("OUT_DIR").unwrap();
+    let out = Path::new(&out);
+    let examples = Path::new("examples");
+
+    let haxe = match process::Command::new("haxe").arg("--version").status() {
+        Ok(status) if status.success() => "haxe",
+        Ok(_) | Err(_) => {
+            println!("cargo:warning=Haxe not found; disabling bundled GUI examples");
+            return false;
+        }
+    };
+
+    println!("Compiling examples ...");
+    for example in ["Basic", "BranchExpr"] {
+        let src_file = Path::new(example).with_extension("hx");
+        let source = examples.join(example).with_extension("hx");
+        let dest = out.join(example).with_extension("hl");
+        let src_path = source.display();
+        println!("cargo:rerun-if-changed={src_path}");
+
+        let status = process::Command::new(haxe)
+            .current_dir(examples)
+            .arg("-hl")
+            .arg(&dest)
+            .arg("-main")
+            .arg(&src_file)
+            .status();
+        match status {
+            Ok(status) if status.success() => {}
+            Ok(_) | Err(_) => {
+                println!("cargo:warning=Failed to compile GUI examples; disabling bundled examples");
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 #[cfg(target_os = "windows")]

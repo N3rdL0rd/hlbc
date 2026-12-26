@@ -14,7 +14,7 @@ use crate::views::{
 };
 
 mod about;
-#[cfg(feature = "examples")]
+#[cfg(all(feature = "examples", gui_examples))]
 mod examples;
 mod model;
 mod shortcuts;
@@ -152,7 +152,7 @@ impl App {
                 self.open_file();
             }
 
-            #[cfg(feature = "examples")]
+            #[cfg(all(feature = "examples", gui_examples))]
             ui.menu_button(
                 style::text("Example", style::get().homepage_button.clone()),
                 |ui| {
@@ -205,7 +205,7 @@ impl App {
         }
     }
 
-    #[cfg(feature = "examples")]
+    #[cfg(all(feature = "examples", gui_examples))]
     fn load_examples_button(&mut self, ui: &mut Ui) {
         ui.menu_button("Load example", |ui| {
             for example in examples::EXAMPLES {
@@ -216,7 +216,7 @@ impl App {
         });
     }
 
-    #[cfg(feature = "examples")]
+    #[cfg(all(feature = "examples", gui_examples))]
     fn load_example(&mut self, example: examples::Example) {
         let mut cursor = std::io::Cursor::new(example.data);
         let code = Bytecode::deserialize(&mut cursor).unwrap();
@@ -281,7 +281,7 @@ impl App {
                             self.open_file();
                         }
 
-                        #[cfg(feature = "examples")]
+                        #[cfg(all(feature = "examples", gui_examples))]
                         self.load_examples_button(ui);
 
                         if ui
