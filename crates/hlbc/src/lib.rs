@@ -98,6 +98,8 @@ pub struct Bytecode {
     /// Acceleration structure mapping function names to function indexes in the function pool
     fnames: HashMap<Str, usize>,
     pub globals_initializers: HashMap<RefGlobal, usize>,
+    /// Name-resolution tables, built on first use by [`index::image_index`].
+    image_index: std::sync::OnceLock<std::sync::Arc<index::ImageIndex>>,
 }
 
 impl Bytecode {
@@ -148,6 +150,7 @@ impl Default for Bytecode {
             findexes: vec![],
             fnames: Default::default(),
             globals_initializers: Default::default(),
+            image_index: Default::default(),
         }
     }
 }

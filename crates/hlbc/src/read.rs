@@ -242,6 +242,7 @@ impl Bytecode {
             findexes,
             fnames,
             globals_initializers,
+            image_index: Default::default(),
         })
     }
 }

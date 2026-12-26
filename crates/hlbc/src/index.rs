@@ -8,12 +8,11 @@
 //! type table on every query.
 //!
 //! Everything here is derived from data already in [`Bytecode`]; nothing is
-//! serialized. Indices are built once per image and cached behind a
-//! [`std::sync::OnceLock`] on [`ImageIndex`], which callers obtain via
-//! [`image_index`].
+//! serialized. Indices are built once per image and cached in the
+//! [`Bytecode`] itself; callers obtain them via [`image_index`].
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use crate::types::{FunPtr, ObjField, RefGlobal, Type, TypeObj};
 use crate::{Bytecode, Resolve, Str};
@@ -209,26 +208,10 @@ impl ImageIndex {
     }
 }
 
-/// Global registry of built indices keyed on the `Bytecode` allocation
-/// address. Indices are immutable once built, so an `Arc` is shared freely.
-static INDICES: RwLock<Option<HashMap<usize, Arc<ImageIndex>>>> = RwLock::new(None);
-
 /// The lazily-built per-image lookup index for `code`. Built once per image,
-/// shared across threads.
+/// shared across threads. It lives in the image, so it can never describe another one.
 pub fn image_index(code: &Bytecode) -> Arc<ImageIndex> {
-    let ptr = code as *const Bytecode as usize;
-    {
-        let guard = INDICES.read().unwrap();
-        if let Some(map) = guard.as_ref() {
-            if let Some(idx) = map.get(&ptr) {
-                return idx.clone();
-            }
-        }
-    }
-    let built = Arc::new(ImageIndex::build(code));
-    let mut guard = INDICES.write().unwrap();
-    let map = guard.get_or_insert_with(HashMap::new);
-    map.entry(ptr).or_insert_with(|| built.clone()).clone()
+    code.image_index.get_or_init(|| Arc::new(ImageIndex::build(code))).clone()
 }
 
 /// Resolve a findex to a [`FunPtr`] borrowed from `code`.
