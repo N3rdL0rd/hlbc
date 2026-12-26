@@ -27,13 +27,14 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hlbc::index::{full_func_name, SearchIndex};
 use hlbc::{Bytecode, FunPtr};
 use hlbc_equiv::score::{self, CompareOptions, ProjectReport, ScoreOneResult};
 use hlbc_equiv::Signer;
+use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
 const DEFAULT_SOCKET: &str = "/tmp/deadcells-score.sock";
@@ -695,6 +696,16 @@ fn respond(line: &str, scorer: &Scorer) -> String {
     s
 }
 
+/// Resolved opcode lines of `name`, empty when the image has no such function.
+fn asm_of(code: &Bytecode, index: &SearchIndex, name: &str) -> Vec<String> {
+    index
+        .find(code, name)
+        .iter()
+        .find_map(|f| f.as_fn())
+        .map(|f| score::func_asm_lines(code, f))
+        .unwrap_or_default()
+}
+
 fn serve_stdio(scorer: &Scorer) {
     eprintln!("serving on stdin/stdout");
     let stdin = std::io::stdin();
@@ -793,6 +804,7 @@ fn main() {
     let mut diff = false;
     let mut variants = false;
     let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut game_src: Vec<PathBuf> = Vec::new();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -817,6 +829,12 @@ fn main() {
             }
             "--compare" | "--score-all" | "--compare-all" => compare_all = true,
             "--diff" => diff = true,
+            "--game-src" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    game_src.push(PathBuf::from(p));
+                }
+            }
             "--variants" => variants = true,
             "--name" | "-n" => {
                 i += 1;
@@ -852,7 +870,8 @@ fn main() {
                      \x20 --name NAME       score functions (repeatable, or positional)\n\
                      \x20 --pair O R        score recomp name R against original O\n\
                      \x20 --variants        discover __vN siblings for names\n\
-                     \x20 --diff            include unified diffs\n",
+                     \x20 --diff            include unified diffs (with --compare, also raw_score)\n\
+                     \x20 --game-src DIR    with --compare, only classes and packages found in DIR (repeatable)\n",
                     DEFAULT_SOCKET, DEFAULT_MAX_CACHE
                 );
                 return;
@@ -890,12 +909,46 @@ fn main() {
         let orig_signer = orig_strict;
         let recomp_signer = recomp_strict;
         if compare_all || (names.is_empty() && pairs.is_empty()) {
-            let report: ProjectReport =
-                score::compare_projects(&scorer.original, code, CompareOptions::default());
-            println!(
-                "{}",
-                json!({"results": report.results, "summary": report.summary})
+            let game = (!game_src.is_empty()).then(|| {
+                let dirs: Vec<&Path> = game_src.iter().map(PathBuf::as_path).collect();
+                score::game_top_level_names(&dirs, false)
+            });
+            if game.as_ref().is_some_and(|g| g.is_empty()) {
+                eprintln!("error: --game-src holds no classes or packages");
+                std::process::exit(1);
+            }
+            let filter = game
+                .as_ref()
+                .map(|g| move |name: &str| score::is_game_function(name, g));
+            let report: ProjectReport = score::compare_projects(
+                &scorer.original,
+                code,
+                CompareOptions {
+                    strict: true,
+                    use_equivalence: true,
+                    name_filter: filter.as_ref().map(|f| f as &dyn Fn(&str) -> bool),
+                },
             );
+            let mut results = serde_json::to_value(&report.results).unwrap();
+            if diff {
+                let differing: Vec<(&String, f64, String)> = report
+                    .results
+                    .par_iter()
+                    .filter(|(_, r)| r.status != "matched")
+                    .map(|(name, _)| {
+                        let a = asm_of(&scorer.original, &scorer.orig_index, name);
+                        let b = asm_of(code, idx, name);
+                        let raw = if b.is_empty() { 0.0 } else { score::score(&a, &b) };
+                        let text = score::unified_diff(&a, &b, "original", "recompiled", 3);
+                        (name, raw, text)
+                    })
+                    .collect();
+                for (name, raw, text) in differing {
+                    results[name]["raw_score"] = raw.into();
+                    results[name]["diff"] = text.into();
+                }
+            }
+            println!("{}", json!({"results": results, "summary": report.summary}));
             return;
         }
         let pair_list: Vec<(String, Option<String>)> = if !pairs.is_empty() {
