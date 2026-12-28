@@ -474,16 +474,24 @@ impl Namer {
             })
     }
 
-    /// The entry point, if its opcodes always run in order.
-    fn startup<'a>(&self, code: &'a Bytecode) -> Option<&'a Function> {
+    /// The entry point and its leading opcodes, which always run once and in order.
+    /// Haxe 4.3 follows type registration with an early return, so later branches do
+    /// not matter unless one jumps back into the leading opcodes.
+    fn startup<'a>(&self, code: &'a Bytecode) -> Option<(&'a Function, &'a [Opcode])> {
         use Opcode::*;
         let Some(FunPtr::Fun(entry)) = findex_fun(code, code.entrypoint.0) else { return None };
-        (!entry.ops.iter().any(|op| matches!(op,
-            JTrue { .. } | JFalse { .. } | JNull { .. } | JNotNull { .. } |
-            JSLt { .. } | JSGte { .. } | JSGt { .. } | JSLte { .. } | JULt { .. } |
-            JUGte { .. } | JNotLt { .. } | JNotGte { .. } | JEq { .. } | JNotEq { .. } |
-            JAlways { .. } | Switch { .. } | Trap { .. }
-        ))).then_some(entry)
+        let jump = |op: &Opcode| match op {
+            JTrue { offset, .. } | JFalse { offset, .. } | JNull { offset, .. } | JNotNull { offset, .. } |
+            JSLt { offset, .. } | JSGte { offset, .. } | JSGt { offset, .. } | JSLte { offset, .. } |
+            JULt { offset, .. } | JUGte { offset, .. } | JNotLt { offset, .. } | JNotGte { offset, .. } |
+            JEq { offset, .. } | JNotEq { offset, .. } | JAlways { offset } | Trap { offset, .. } => Some(*offset),
+            _ => None,
+        };
+        let ops = &entry.ops;
+        let end = ops.iter().position(|op| jump(op).is_some() || matches!(op, Switch { .. })).unwrap_or(ops.len());
+        let returns = ops.iter().enumerate()
+            .any(|(i, op)| jump(op).is_some_and(|offset| i as i64 + 1 + i64::from(offset) < end as i64));
+        (!returns).then_some((entry, &ops[..end]))
     }
 
     /// Class objects no type points at, named by the startup call that registers
@@ -492,7 +500,7 @@ impl Namer {
     fn class_globals(&self, code: &Bytecode) -> HashMap<usize, Vec<String>> {
         enum Value { Type(String), Bytes(String), New(Vec<String>), Class(Vec<String>) }
         let mut result = HashMap::new();
-        let Some(entry) = self.startup(code) else { return result };
+        let Some((entry, ops)) = self.startup(code) else { return result };
         let aliased: HashSet<u32> = entry.ops.iter().filter_map(|op| match op {
             Opcode::Ref { src, .. } => Some(src.0),
             _ => None,
@@ -502,7 +510,7 @@ impl Namer {
         let reg_type = |reg: u32| entry.regs.get(reg as usize).copied();
         let mut known = HashMap::<u32, Value>::new();
         let mut stored = HashMap::<u32, Vec<usize>>::new();
-        for op in &entry.ops {
+        for op in ops {
             let mut value = None;
             match op {
                 Opcode::Type { ty, .. } => value = Some(Value::Type(self.type_index(code, ty.0))),
@@ -575,8 +583,8 @@ impl Namer {
     fn enum_globals(&self, code: &Bytecode) -> HashMap<usize, Vec<String>> {
         use Opcode::*;
         let mut result = HashMap::new();
-        let Some(entry) = self.startup(code) else { return result };
-        for (i, header) in entry.ops.windows(4).enumerate() {
+        let Some((entry, ops)) = self.startup(code) else { return result };
+        for (i, header) in ops.windows(4).enumerate() {
             let [Type { dst: a, .. }, Type { dst: b, ty },
                  Call2 { dst, fun, arg0, arg1 }, Field { dst: array, obj, field }] = header else { continue };
             if a == b || a != arg0 || b != arg1 || obj != dst { continue; }
@@ -588,7 +596,7 @@ impl Namer {
             if class.as_obj().is_none() || names.get(&field.0).map(std::string::String::as_str) != Some("__evalues__") { continue; }
             let desc = self.type_index(code, ty.0);
             if desc == "enum:__ClosureCtx" { continue; }
-            for group in entry.ops[i + 4..].chunks_exact(4) {
+            for group in ops[i + 4..].chunks_exact(4) {
                 let [Int { dst: index, ptr }, GetArray { dst: value, array: source, index: key },
                      SafeCast { dst: cast, src }, SetGlobal { global, src: stored }] = group else { break };
                 if array != source || array == index || index != key || value != src || cast != stored

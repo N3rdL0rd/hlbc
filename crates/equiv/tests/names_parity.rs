@@ -510,6 +510,20 @@ fn enum_singletons_use_the_initializer_tag_not_the_global_number() {
         namer(&code).global_(&code, 1),
         ["enum", "enum:Side", "0", "Left"]
     );
+    // An early return after registration, as Haxe 4.3 emits, leaves both identities intact.
+    let branch = |offset| Opcode::JNull {
+        reg: Reg(6),
+        offset,
+    };
+    code.functions.last_mut().unwrap().ops.push(branch(0));
+    assert_eq!(
+        namer(&code).global_(&code, 0),
+        ["enum", "enum:Side", "1", "Right"]
+    );
+    // A jump back into it does not.
+    *code.functions.last_mut().unwrap().ops.last_mut().unwrap() = branch(-5);
+    assert_eq!(namer(&code).global_(&code, 0)[0], "global?");
+    code.functions.last_mut().unwrap().ops.pop();
     code.functions
         .last_mut()
         .unwrap()
