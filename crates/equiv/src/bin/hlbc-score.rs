@@ -12,9 +12,9 @@
 //!   -> {"results": [{name, score, verdict, orig_ops, recomp_ops,
 //!                    recomp_name?, diff?, missing_in?, error?}, ...]}
 //!
-//! Verdicts: EQUIVALENT when behavioural signatures match, EXACT when the
-//! opcode score is 1.0, DIFFERENT otherwise, MISSING when a side lacks the
-//! function.
+//! EQUIVALENT requires matching behavioural signatures. DIFFERENT means
+//! equivalence was not proven, even at an opcode score of 1.0. MISSING
+//! means a name does not identify a unique bytecode function.
 //!
 //! Extra ops (not in the Python server, additive only):
 //!   {"op":"compare"|"score-all", "hl": path, ...} -> compare_project report
@@ -252,7 +252,7 @@ impl Scorer {
         let names = obj.get("names");
         let pairs = obj.get("pairs");
         let want_diff = obj.get("diff").and_then(Value::as_bool).unwrap_or(false);
-        // diff_opcodes flags (not in score_server.py, accepted for parity).
+        // Signature options shared with score_server.py.
         let strict = obj.get("strict").and_then(Value::as_bool).unwrap_or(true);
         let relaxed = obj.get("relaxed").and_then(Value::as_bool).unwrap_or(false);
         let strict = if relaxed { false } else { strict };
@@ -309,12 +309,6 @@ impl Scorer {
             Err(e) => return json!({"error": e}),
         };
         let (code, idx) = (&recomp.code, &recomp.index);
-        // Reuse the per-image signers so signature memoisation persists
-        // across requests (strict flag selects the variant).
-        let (orig_strict, orig_relaxed) = self.orig_signers();
-        let orig_signer = if strict { orig_strict } else { orig_relaxed };
-        let (recomp_strict, recomp_relaxed) = recomp.signers();
-        let recomp_signer = if strict { recomp_strict } else { recomp_relaxed };
 
         // Build the (orig_name, recomp_name) pair list exactly like Python.
         let pair_list: Vec<(String, Option<String>)> = if let Some(pairs) = pairs {
@@ -360,22 +354,13 @@ impl Scorer {
                 }));
                 continue;
             }
-            // score.rs's score_one uses Signer for both signatures; use_equivalence
-            // isn't a parameter there (it always tries signatures, matching
-            // score_server.py which has no such flag). For parity with
-            // diff_opcodes --no-equivalence we short-circuit below.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                score_one_result(
-                    &self.original,
-                    &self.orig_index,
-                    code,
-                    idx,
+                self.score_one(
+                    &recomp,
                     &name,
                     recomp_name.as_deref(),
                     want_diff,
-                    use_equivalence,
-                    orig_signer,
-                    recomp_signer,
+                    use_equivalence.then_some(strict),
                 )
             }));
             let mut result = match result {
@@ -552,86 +537,30 @@ impl Scorer {
             lookup_response(&self.original, &self.orig_index, name)
         }
     }
-}
 
-/// score_one honoring use_equivalence (score.rs's version always signs;
-/// score_server.py has no such flag, so this only matters for the extra ops).
-fn score_one_result(
-    original: &Bytecode,
-    orig_idx: &SearchIndex,
-    code: &Bytecode,
-    idx: &SearchIndex,
-    name: &str,
-    recomp_name: Option<&str>,
-    want_diff: bool,
-    use_equivalence: bool,
-    orig_signer: &Signer<'_>,
-    recomp_signer: &Signer<'_>,
-) -> ScoreOneResult {
-    if use_equivalence {
-        return score::score_one(
-            original,
-            orig_idx,
-            code,
-            idx,
-            name,
-            recomp_name,
-            want_diff,
-            orig_signer,
-            recomp_signer,
-        );
-    }
-    // --no-equivalence: opcode score only; EXACT iff 1.0 else DIFFERENT.
-    let of = orig_idx.find(original, name);
-    let Some(orig_fun) = of.iter().find_map(|f| f.as_fn()) else {
-        return ScoreOneResult {
-            name: name.to_string(),
-            score: 0.0,
-            verdict: score::verdict::MISSING.into(),
-            orig_ops: 0,
-            recomp_ops: 0,
-            missing_in: Some("original".into()),
-            diff: None,
-            recomp_name: None,
-            error: None,
+    fn score_one(
+        &self,
+        recomp: &ImageEntry,
+        name: &str,
+        recomp_name: Option<&str>,
+        want_diff: bool,
+        strict: Option<bool>,
+    ) -> ScoreOneResult {
+        let Some(strict) = strict else {
+            return score::score_one_opcodes(
+                &self.original, &self.orig_index, &recomp.code, &recomp.index,
+                name, recomp_name, want_diff,
+            );
         };
-    };
-    let rf = idx.find(code, recomp_name.unwrap_or(name));
-    let Some(recomp_fun) = rf.iter().find_map(|f| f.as_fn()) else {
-        return ScoreOneResult {
-            name: name.to_string(),
-            score: 0.0,
-            verdict: score::verdict::MISSING.into(),
-            orig_ops: score::func_asm_lines(original, orig_fun).len(),
-            recomp_ops: 0,
-            missing_in: Some("recompiled".into()),
-            diff: None,
-            recomp_name: None,
-            error: None,
-        };
-    };
-    let oa = score::func_asm_lines(original, orig_fun);
-    let rb = score::func_asm_lines(code, recomp_fun);
-    let s = score::score(&oa, &rb);
-    ScoreOneResult {
-        name: name.to_string(),
-        score: s,
-        verdict: if s == 1.0 {
-            score::verdict::EXACT
-        } else {
-            score::verdict::DIFFERENT
-        }
-        .into(),
-        orig_ops: oa.len(),
-        recomp_ops: rb.len(),
-        missing_in: None,
-        diff: if want_diff {
-            Some(score::unified_diff(&oa, &rb, "orig", "rec", 2))
-        } else {
-            None
-        },
-        recomp_name: recomp_name.map(String::from),
-        error: None,
+
+        let (orig_strict, orig_relaxed) = self.orig_signers();
+        let (recomp_strict, recomp_relaxed) = recomp.signers();
+        score::score_one(
+            &self.original, &self.orig_index, &recomp.code, &recomp.index,
+            name, recomp_name, want_diff,
+            if strict { orig_strict } else { orig_relaxed },
+            if strict { recomp_strict } else { recomp_relaxed },
+        )
     }
 }
 
@@ -698,10 +627,7 @@ fn respond(line: &str, scorer: &Scorer) -> String {
 
 /// Resolved opcode lines of `name`, empty when the image has no such function.
 fn asm_of(code: &Bytecode, index: &SearchIndex, name: &str) -> Vec<String> {
-    index
-        .find(code, name)
-        .iter()
-        .find_map(|f| f.as_fn())
+    score::unique_function(code, index, name)
         .map(|f| score::func_asm_lines(code, f))
         .unwrap_or_default()
 }
@@ -802,6 +728,7 @@ fn main() {
     let mut names: Vec<String> = Vec::new();
     let mut compare_all = false;
     let mut diff = false;
+    let mut use_equivalence = true;
     let mut variants = false;
     let mut pairs: Vec<(String, String)> = Vec::new();
     let mut game_src: Vec<PathBuf> = Vec::new();
@@ -829,6 +756,7 @@ fn main() {
             }
             "--compare" | "--score-all" | "--compare-all" => compare_all = true,
             "--diff" => diff = true,
+            "--no-equivalence" => use_equivalence = false,
             "--game-src" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
@@ -871,6 +799,7 @@ fn main() {
                      \x20 --pair O R        score recomp name R against original O\n\
                      \x20 --variants        discover __vN siblings for names\n\
                      \x20 --diff            include unified diffs (with --compare, also raw_score)\n\
+                     \x20 --no-equivalence  opcode similarity only; do not prove matches\n\
                      \x20 --game-src DIR    with --compare, only classes and packages found in DIR (repeatable)\n",
                     DEFAULT_SOCKET, DEFAULT_MAX_CACHE
                 );
@@ -904,10 +833,6 @@ fn main() {
         };
         let code = &recomp.code;
         let idx = &recomp.index;
-        let (orig_strict, _) = scorer.orig_signers();
-        let (recomp_strict, _) = recomp.signers();
-        let orig_signer = orig_strict;
-        let recomp_signer = recomp_strict;
         if compare_all || (names.is_empty() && pairs.is_empty()) {
             let game = (!game_src.is_empty()).then(|| {
                 let dirs: Vec<&Path> = game_src.iter().map(PathBuf::as_path).collect();
@@ -925,7 +850,7 @@ fn main() {
                 code,
                 CompareOptions {
                     strict: true,
-                    use_equivalence: true,
+                    use_equivalence,
                     name_filter: filter.as_ref().map(|f| f as &dyn Fn(&str) -> bool),
                 },
             );
@@ -971,16 +896,12 @@ fn main() {
                 }));
                 continue;
             }
-            let mut r = score::score_one(
-                &scorer.original,
-                &scorer.orig_index,
-                code,
-                idx,
+            let mut r = scorer.score_one(
+                &recomp,
                 &name,
                 recomp_name.as_deref(),
                 diff,
-                orig_signer,
-                recomp_signer,
+                use_equivalence.then_some(true),
             );
             if let Some(rn) = &recomp_name {
                 if *rn != name {

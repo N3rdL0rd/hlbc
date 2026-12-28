@@ -10,5 +10,6 @@ pub mod lift;
 pub mod names;
 pub mod score;
 
+mod sccp;
 mod signature;
 pub use signature::{equivalent, signature, Signature, Signer};

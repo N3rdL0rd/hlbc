@@ -29,7 +29,7 @@
 use std::collections::{HashMap, HashSet};
 
 use hlbc::opcodes::Opcode;
-use hlbc::types::RefType;
+use hlbc::types::{RefType, Type};
 use hlbc::Bytecode;
 
 use crate::names::{is_int_like, Namer};
@@ -65,8 +65,7 @@ fn is_pure(name: &str) -> bool {
         "Mov" | "Int" | "Float" | "Bool" | "Bytes" | "String" | "Null" | "Neg" | "Not" | "Incr"
             | "Decr" | "Add" | "Sub" | "Mul" | "SDiv" | "UDiv" | "SMod" | "UMod" | "Shl" | "SShr"
             | "UShr" | "And" | "Or" | "Xor" | "StaticClosure" | "InstanceClosure" | "GetGlobal"
-            | "Type" | "GetType" | "GetTID" | "ToDyn" | "ToSFloat" | "ToUFloat" | "ToInt"
-            | "ToVirtual" | "UnsafeCast"
+            | "Type" | "GetType" | "ToDyn" | "ToSFloat" | "ToUFloat" | "ToInt" | "UnsafeCast"
     )
 }
 
@@ -95,7 +94,7 @@ pub struct Term {
     /// condition operands, switch selector).
     pub regs: Vec<u32>,
     /// Condition predicate for `kind == "cond"`: one of "true", "null", "eq",
-    /// "slt", "ult", "lt", "lte", "ugte" (crashlink `_normalise_cond` output).
+    /// "slt", "ult", "lt", "lte", "ugte", or an original "effect:<opcode>".
     pub pred: &'static str,
     /// The jump is taken when the predicate is *false* (only meaningful before
     /// canonical ordering; `lift` always emits `negated = false` on `cond`
@@ -263,7 +262,12 @@ pub fn uses_defs(op: &Opcode) -> (Vec<u32>, Vec<u32>) {
             uses.extend(args.iter().map(|r| r.0));
             defs.push(dst.0);
         }
-        Opcode::CallMethod { dst, args, .. } | Opcode::CallThis { dst, args, .. } => {
+        Opcode::CallMethod { dst, args, .. } => {
+            uses.extend(args.iter().map(|r| r.0));
+            defs.push(dst.0);
+        }
+        Opcode::CallThis { dst, args, .. } => {
+            uses.push(0);
             uses.extend(args.iter().map(|r| r.0));
             defs.push(dst.0);
         }
@@ -279,9 +283,9 @@ pub fn uses_defs(op: &Opcode) -> (Vec<u32>, Vec<u32>) {
             uses.push(obj.0);
             defs.push(dst.0);
         }
-        Opcode::VirtualClosure { dst, obj, field } => {
+        Opcode::VirtualClosure { dst, obj, .. } => {
+            // The encoded field is a prototype slot, not a register read.
             uses.push(obj.0);
-            uses.push(field.0);
             defs.push(dst.0);
         }
         Opcode::GetGlobal { dst, .. } => {
@@ -302,9 +306,11 @@ pub fn uses_defs(op: &Opcode) -> (Vec<u32>, Vec<u32>) {
             uses.push(src.0);
         }
         Opcode::SetThis { src, .. } => {
+            uses.push(0);
             uses.push(src.0);
         }
         Opcode::GetThis { dst, .. } => {
+            uses.push(0);
             defs.push(dst.0);
         }
         Opcode::DynGet { dst, obj, .. } => {
@@ -314,25 +320,19 @@ pub fn uses_defs(op: &Opcode) -> (Vec<u32>, Vec<u32>) {
         Opcode::JTrue { cond, .. } | Opcode::JFalse { cond, .. } => {
             uses.push(cond.0);
         }
-        Opcode::JNull { reg, .. }
-        | Opcode::JNotNull { reg, .. }
-        | Opcode::JSLt { a: reg, .. }
-        | Opcode::JSGte { a: reg, .. }
-        | Opcode::JSGt { a: reg, .. }
-        | Opcode::JSLte { a: reg, .. }
-        | Opcode::JULt { a: reg, .. }
-        | Opcode::JUGte { a: reg, .. }
-        | Opcode::JNotLt { a: reg, .. }
-        | Opcode::JNotGte { a: reg, .. }
-        | Opcode::JEq { a: reg, .. }
-        | Opcode::JNotEq { a: reg, .. } => {
-            // Only the first operand here; the second `b` is handled below —
-            // this arm can't bind both, so do it explicitly.
+        Opcode::JNull { reg, .. } | Opcode::JNotNull { reg, .. } => {
             uses.push(reg.0);
-            if let Some(b) = op_second_reg(op) {
-                uses.push(b);
-            }
         }
+        Opcode::JSLt { a, b, .. }
+        | Opcode::JSGte { a, b, .. }
+        | Opcode::JSGt { a, b, .. }
+        | Opcode::JSLte { a, b, .. }
+        | Opcode::JULt { a, b, .. }
+        | Opcode::JUGte { a, b, .. }
+        | Opcode::JNotLt { a, b, .. }
+        | Opcode::JNotGte { a, b, .. }
+        | Opcode::JEq { a, b, .. }
+        | Opcode::JNotEq { a, b, .. } => uses.extend([a.0, b.0]),
         Opcode::JAlways { .. } | Opcode::Label | Opcode::Nop | Opcode::Assert => {}
         Opcode::Ret { ret } => {
             uses.push(ret.0);
@@ -395,19 +395,18 @@ pub fn uses_defs(op: &Opcode) -> (Vec<u32>, Vec<u32>) {
     (uses, defs)
 }
 
-/// Second register operand of a two-register conditional jump (`b`).
-fn op_second_reg(op: &Opcode) -> Option<u32> {
+fn comparison_regs(op: &Opcode) -> Option<[u32; 2]> {
     match op {
-        Opcode::JSLt { b, .. }
-        | Opcode::JSGte { b, .. }
-        | Opcode::JSGt { b, .. }
-        | Opcode::JSLte { b, .. }
-        | Opcode::JULt { b, .. }
-        | Opcode::JUGte { b, .. }
-        | Opcode::JNotLt { b, .. }
-        | Opcode::JNotGte { b, .. }
-        | Opcode::JEq { b, .. }
-        | Opcode::JNotEq { b, .. } => Some(b.0),
+        Opcode::JSLt { a, b, .. }
+        | Opcode::JSGte { a, b, .. }
+        | Opcode::JSGt { a, b, .. }
+        | Opcode::JSLte { a, b, .. }
+        | Opcode::JULt { a, b, .. }
+        | Opcode::JUGte { a, b, .. }
+        | Opcode::JNotLt { a, b, .. }
+        | Opcode::JNotGte { a, b, .. }
+        | Opcode::JEq { a, b, .. }
+        | Opcode::JNotEq { a, b, .. } => Some([a.0, b.0]),
         _ => None,
     }
 }
@@ -436,17 +435,8 @@ fn normalise_cond(
         Opcode::JEq { a, b, .. } => ("eq", [a.0, b.0], false),
         Opcode::JNotEq { a, b, .. } => ("eq", [a.0, b.0], true),
         other => {
-            let (name, a, b) = match other {
-                Opcode::JSLt { a, b, .. }
-                | Opcode::JSGte { a, b, .. }
-                | Opcode::JSGt { a, b, .. }
-                | Opcode::JSLte { a, b, .. }
-                | Opcode::JULt { a, b, .. }
-                | Opcode::JUGte { a, b, .. }
-                | Opcode::JNotLt { a, b, .. }
-                | Opcode::JNotGte { a, b, .. } => (other.name(), a.0, b.0),
-                _ => unreachable!("not a conditional jump"),
-            };
+            let [a, b] = comparison_regs(other).expect("not a conditional jump");
+            let name = other.name();
             let ints = is_int_like(kind_of(a));
             // (predicate, operands, negated); operand order matters.
             let (pred, ops, neg): (&'static str, [u32; 2], bool) = if ints {
@@ -480,6 +470,39 @@ fn normalise_cond(
             (pred, ops, neg)
         }
     }
+}
+
+/// Comparisons may call user code or dereference a nullable Type. Preserve the
+/// original opcode and operand order in either case.
+fn comparison_effect(op: &Opcode, code: &Bytecode, a: RefType, b: RefType) -> Option<&'static str> {
+    let dynamic = |t: RefType| matches!(code.types[t.0], Type::Dyn | Type::Fun(_));
+    let custom = || {
+        let mut next = Some(a);
+        while let Some(t) = next {
+            let (Type::Obj(obj) | Type::Struct(obj)) = &code.types[t.0] else { break };
+            if obj.protos.iter().any(|p| p.name(code).as_str() == "__compare") {
+                return true;
+            }
+            next = obj.super_;
+        }
+        false
+    };
+    if !(dynamic(a) || dynamic(b) || matches!(code.types[a.0], Type::Type) || custom()) {
+        return None;
+    }
+    Some(match op {
+        Opcode::JEq { .. } => "effect:JEq",
+        Opcode::JNotEq { .. } => "effect:JNotEq",
+        Opcode::JSLt { .. } => "effect:JSLt",
+        Opcode::JSGte { .. } => "effect:JSGte",
+        Opcode::JSGt { .. } => "effect:JSGt",
+        Opcode::JSLte { .. } => "effect:JSLte",
+        Opcode::JULt { .. } => "effect:JULt",
+        Opcode::JUGte { .. } => "effect:JUGte",
+        Opcode::JNotLt { .. } => "effect:JNotLt",
+        Opcode::JNotGte { .. } => "effect:JNotGte",
+        _ => unreachable!("not a two-register condition"),
+    })
 }
 
 /// An int constant as its register holds it (signed for I32/I64, masked for
@@ -558,7 +581,7 @@ fn facts(
             }
             "Mov" => {
                 if let Opcode::Mov { src, .. } = op {
-                    if !address_taken.contains(&src.0) {
+                    if !address_taken.contains(&src.0) && kind_of(src.0) == kind_of(dst) {
                         if let Some(f) = facts.get(&src.0).copied() {
                             facts.insert(dst, f);
                         }
@@ -645,18 +668,18 @@ fn op_dst(op: &Opcode) -> Option<u32> {
 /// Whether the jump is certainly taken (Some(true)) or certainly not
 /// (Some(false)), if the facts settle it. Port of crashlink `_decide`.
 fn decide(pred: &str, operands: &[u32], negated: bool, facts: &HashMap<u32, Fact>, bits: u32) -> Option<bool> {
-    let known: Vec<Option<Fact>> = operands.iter().map(|r| facts.get(r).copied()).collect();
+    let known = |i: usize| facts.get(&operands[i]).copied();
     let base: Option<bool> = match pred {
-        "null" => match known[0] {
+        "null" => match known(0) {
             Some(Fact::Null) => Some(true),
             Some(Fact::NonNull) => Some(false),
             _ => None,
         },
-        "true" => match known[0] {
+        "true" => match known(0) {
             Some(Fact::Int(v)) => Some(v != 0),
             _ => None,
         },
-        "eq" => match (known[0], known[1]) {
+        "eq" => match (known(0), known(1)) {
             (Some(Fact::Int(x)), Some(Fact::Int(y))) => Some(x == y),
             (Some(Fact::Null), Some(Fact::NonNull)) | (Some(Fact::NonNull), Some(Fact::Null)) => {
                 Some(false)
@@ -664,7 +687,7 @@ fn decide(pred: &str, operands: &[u32], negated: bool, facts: &HashMap<u32, Fact
             _ => None,
         },
         "slt" | "ult" => {
-            if let (Some(Fact::Int(x)), Some(Fact::Int(y))) = (known[0], known[1]) {
+            if let (Some(Fact::Int(x)), Some(Fact::Int(y))) = (known(0), known(1)) {
                 if bits != 0 {
                     let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
                     let xu = (x as u64) & mask;
@@ -759,24 +782,22 @@ fn drop_dead_values(
                 }
             }
         }
-        let mut kept: Vec<Opcode> = Vec::with_capacity(block.ops.len());
-        for op in block.ops.iter().rev() {
-            let name = op.name();
+        block.ops.reverse();
+        block.ops.retain(|op| {
             let (ou, od) = uses_defs(op);
-            if is_pure(name)
+            if is_pure(op.name())
                 && !od.is_empty()
                 && od.iter().all(|r| !live.contains(r) && !address_taken.contains(r))
             {
-                continue;
+                return false;
             }
             for r in od {
                 live.remove(&r);
             }
             live.extend(ou);
-            kept.push(op.clone());
-        }
-        kept.reverse();
-        block.ops = kept;
+            true
+        });
+        block.ops.reverse();
     }
 }
 
@@ -933,57 +954,35 @@ pub fn lift(
             };
             let fall = fall as u32;
             if CONDITIONALS.contains(&name) {
-                let (pred, operands, negated) = normalise_cond(last, namer, code, regs);
-                // crashlink keeps the operand tuple at the predicate's arity.
-                let operands: Vec<u32> = if matches!(pred, "true" | "null") {
-                    vec![operands[0]]
-                } else {
-                    operands.to_vec()
-                };
+                let kind_of = |r: u32| namer.kind_of(code, regs[r as usize].0);
+                let (mut pred, mut operands, mut negated) = normalise_cond(last, namer, code, regs);
                 let f = facts(&block.ops, code, &address_taken, regs, namer);
-                if pred == "eq" {
-                    let f0 = f.get(&operands[0]);
-                    let f1 = f.get(&operands[1]);
-                    if matches!(f0, Some(Fact::Null)) || matches!(f1, Some(Fact::Null)) {
-                        // `x == null` is a test for null, however it was written.
-                        let other = if matches!(f0, Some(Fact::Null)) {
-                            operands[1]
-                        } else {
-                            operands[0]
-                        };
-                        let bits = kind_bits(namer.kind_of(code, regs[other as usize].0));
-                        decided.insert(
-                            start as u32,
-                            decide("null", &[other], negated, &f, bits),
-                        );
-                        pending_cond.insert(
-                            start as u32,
-                            CondInfo {
-                                pred: "null",
-                                operands: vec![other],
-                                negated,
-                                target: target as u32,
-                                fall,
-                            },
-                        );
-                        block.term = Term {
-                            kind: "cond",
-                            regs: Vec::new(),
-                            pred: "",
-                            negated: false,
-                            succs: Vec::new(),
-                        };
-                        raw.insert(start as u32, block);
-                        continue;
+                if let Some([a, b]) = comparison_regs(last) {
+                    // Ordinary equality with null short-circuits before a user callback.
+                    // Type equality calls hl_same_type, which can dereference either operand.
+                    if pred == "eq"
+                        && kind_of(a) != 13
+                        && (f.get(&a) == Some(&Fact::Null) || f.get(&b) == Some(&Fact::Null))
+                    {
+                        pred = "null";
+                        operands[0] = if f.get(&a) == Some(&Fact::Null) { b } else { a };
+                    } else if let Some(effect) =
+                        comparison_effect(last, code, regs[a as usize], regs[b as usize])
+                    {
+                        pred = effect;
+                        operands = [a, b];
+                        negated = false;
                     }
                 }
-                let bits = kind_bits(namer.kind_of(code, regs[operands[0] as usize].0));
-                decided.insert(start as u32, decide(pred, &operands, negated, &f, bits));
+                let arity = if matches!(pred, "true" | "null") { 1 } else { 2 };
+                let operands = &operands[..arity];
+                let bits = order_bits(pred, operands, kind_of);
+                decided.insert(start as u32, decide(pred, operands, negated, &f, bits));
                 pending_cond.insert(
                     start as u32,
                     CondInfo {
                         pred,
-                        operands,
+                        operands: operands.to_vec(),
                         negated,
                         target: target as u32,
                         fall,
@@ -1082,19 +1081,20 @@ pub fn lift(
         raw.insert(start as u32, block);
     }
 
-    // raw successor lists keyed by raw start id (for drop_dead_values).
-    let mut raw_succs: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (start, block) in raw.iter() {
-        if block.term.kind == "cond" {
-            let c = &pending_cond[start];
-            raw_succs.insert(*start, vec![c.target, c.fall]);
-        } else {
-            raw_succs.insert(*start, block.term.succs.clone());
-        }
-    }
-    if !ops.iter().any(|op| op.name() == "Trap") {
-        // a handler reads registers the body wrote, which liveness over
-        // normal edges misses
+    let has_traps = ops.iter().any(|op| matches!(op, Opcode::Trap { .. }));
+    if !has_traps {
+        // A handler can read registers written inside its protected region;
+        // normal CFG edges do not describe these uses.
+        let raw_succs = raw
+            .iter()
+            .map(|(start, block)| {
+                let succs = match pending_cond.get(start) {
+                    Some(c) => vec![c.target, c.fall],
+                    None => block.term.succs.clone(),
+                };
+                (*start, succs)
+            })
+            .collect();
         let cond_regs: HashMap<u32, Vec<u32>> = pending_cond
             .iter()
             .map(|(s, c)| (*s, c.operands.clone()))
@@ -1176,7 +1176,7 @@ pub fn lift(
         let succs = succ_cache[&start].clone();
         if block.term.kind == "cond" {
             let c = &pending_cond[start];
-            if succs[0] == succs[1] {
+            if succs[0] == succs[1] && !c.pred.starts_with("effect:") {
                 block.term = Term {
                     kind: "jump",
                     regs: Vec::new(),
@@ -1259,7 +1259,6 @@ pub fn lift(
                 block.term = nxt.term;
                 block.ends_trap = nxt.ends_trap;
                 merged = true;
-                break;
             }
             if !merged {
                 break;
@@ -1317,7 +1316,7 @@ pub fn lift(
             }
             let term = &block.term;
             let f = facts(&block.ops, code, &address_taken, regs, namer);
-            let bits = kind_bits(namer.kind_of(code, regs[term.regs[0] as usize].0));
+            let bits = order_bits(term.pred, &term.regs, |r| namer.kind_of(code, regs[r as usize].0));
             if let Some(taken) = decide(term.pred, &term.regs, false, &f, bits) {
                 let succ = if taken { term.succs[0] } else { term.succs[1] };
                 let block = raw.get_mut(&start).unwrap();
@@ -1340,106 +1339,68 @@ pub fn lift(
 
     // -- a materialized boolean folded back into its comparison --------------
     // (crashlink `_fold_materialized`; see lift.py for the full rationale.)
+    fn live_after_join(raw: &HashMap<u32, Block>, reg: u32, successors: &[u32]) -> bool {
+        let mut seen = HashSet::new();
+        let mut pending = successors.to_vec();
+        'walk: while let Some(start) = pending.pop() {
+            if !seen.insert(start) {
+                continue;
+            }
+            let Some(block) = raw.get(&start) else { return true };
+            for op in &block.ops {
+                let (uses, defs) = uses_defs(op);
+                if uses.contains(&reg) {
+                    return true;
+                }
+                if defs.contains(&reg) {
+                    continue 'walk;
+                }
+            }
+            if block.term.regs.contains(&reg) {
+                return true;
+            }
+            pending.extend_from_slice(&block.term.succs);
+        }
+        false
+    }
+
     fn fold_materialized(
         raw: &mut HashMap<u32, Block>,
         entry: u32,
         address_taken: &HashSet<u32>,
     ) -> bool {
-        let (reachable, _) = reach(raw, entry);
-        // preds_of: distinct predecessor sets over reachable blocks.
-        let mut preds_of: HashMap<u32, HashSet<u32>> =
-            reachable.iter().map(|&s| (s, HashSet::new())).collect();
-        for &s in &reachable {
-            let Some(sb) = raw.get(&s) else { continue };
-            let succs = sb.term.succs.clone();
-            let mut distinct: Vec<u32> = Vec::new();
-            for t in succs {
-                if !distinct.contains(&t) {
-                    distinct.push(t);
+        fn arm(raw: &HashMap<u32, Block>, start: u32) -> Option<(u32, bool, u32)> {
+            let block = raw.get(&start)?;
+            match (block.ops.as_slice(), block.term.succs.as_slice()) {
+                ([Opcode::Bool { dst, value }], [join])
+                    if !block.ends_trap && block.term.kind == "jump" =>
+                {
+                    Some((dst.0, *value, *join))
                 }
-            }
-            for t in distinct {
-                if let Some(set) = preds_of.get_mut(&t) {
-                    set.insert(s);
-                }
+                _ => None,
             }
         }
-        for &c in &reachable {
-            let (cterm_kind, cterm_succs, cterm_regs, cterm_pred, c_ends_trap) = {
-                let Some(cb) = raw.get(&c) else { continue };
-                (
-                    cb.term.kind,
-                    cb.term.succs.clone(),
-                    cb.term.regs.clone(),
-                    cb.term.pred,
-                    cb.ends_trap,
-                )
-            };
-            if c_ends_trap
-                || cterm_kind != "cond"
-                || cterm_succs.len() != 2
-                || cterm_succs[0] == cterm_succs[1]
+
+        let (reachable, counts) = reach(raw, entry);
+        for c in reachable {
+            let Some(cb) = raw.get(&c) else { continue };
+            let &[first, second] = cb.term.succs.as_slice() else { continue };
+            if cb.ends_trap
+                || cb.term.kind != "cond"
+                || cb.term.pred.starts_with("effect:")
+                || first == second
             {
                 continue;
             }
-            // Each arm must be a single `Bool` store of the same register to
-            // opposite constants, jumping to a common join.
-            let mut arms: Vec<(u32, bool, u32)> = Vec::with_capacity(2);
-            let mut ok = true;
-            for &arm_start in &cterm_succs {
-                let arm = match raw.get(&arm_start) {
-                    Some(a) => a,
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                };
-                if arm.ends_trap
-                    || arm.ops.len() != 1
-                    || arm.term.kind != "jump"
-                    || arm.term.succs.len() != 1
-                {
-                    ok = false;
-                    break;
-                }
-                match &arm.ops[0] {
-                    Opcode::Bool { dst, value } => {
-                        arms.push((dst.0, *value, arm.term.succs[0]));
-                    }
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if !ok
-                || arms[0].0 != arms[1].0
-                || arms[0].1 == arms[1].1
-                || arms[0].2 != arms[1].2
+            let Some((reg, first_value, join)) = arm(raw, first) else { continue };
+            if arm(raw, second) != Some((reg, !first_value, join))
+                || address_taken.contains(&reg)
+                || [c, first, second].contains(&join)
+                // Counts include the implicit entry edge.
+                || counts[&first] != 1
+                || counts[&second] != 1
+                || counts[&join] != 2
             {
-                continue;
-            }
-            let (reg, join) = (arms[0].0, arms[0].2);
-            if address_taken.contains(&reg)
-                || join == c
-                || join == cterm_succs[0]
-                || join == cterm_succs[1]
-            {
-                continue;
-            }
-            let p0 = preds_of.get(&cterm_succs[0]);
-            let p1 = preds_of.get(&cterm_succs[1]);
-            let only_c = |p: Option<&HashSet<u32>>| {
-                matches!(p, Some(s) if s.len() == 1 && s.contains(&c))
-            };
-            if !only_c(p0) || !only_c(p1) {
-                continue;
-            }
-            let pj = preds_of.get(&join);
-            let join_preds_ok = matches!(pj, Some(s) if s.len() == 2
-                && s.contains(&cterm_succs[0])
-                && s.contains(&cterm_succs[1]));
-            if !join_preds_ok {
                 continue;
             }
             let jb = match raw.get(&join) {
@@ -1466,39 +1427,31 @@ pub fn lift(
                 }
                 negate = true;
             }
-            let (s_true, s_false) = (jb.term.succs[0], jb.term.succs[1]);
-            let mut via = [0u32; 2];
-            for (i, &(_r, value, _j)) in arms.iter().enumerate() {
-                let value = if negate { !value } else { value };
-                via[i] = if value { s_true } else { s_false };
+            if live_after_join(raw, reg, &jb.term.succs) {
+                continue;
             }
-            let cblock = raw.get_mut(&c).unwrap();
-            if via[0] == via[1] {
-                cblock.term = Term {
-                    kind: "jump",
-                    regs: Vec::new(),
-                    pred: "",
-                    negated: false,
-                    succs: vec![via[0]],
-                };
+            let mut succs = jb.term.succs.clone();
+            if first_value == negate {
+                succs.swap(0, 1);
+            }
+            // The predecessor counts rule out an edge from the join back to
+            // an arm or itself, so none of the new targets is being removed.
+            let term = &mut raw.get_mut(&c).unwrap().term;
+            if succs[0] == succs[1] {
+                succs.pop();
+                *term = Term { succs, ..Term::new("jump") };
             } else {
-                cblock.term = Term {
-                    kind: "cond",
-                    regs: cterm_regs,
-                    pred: cterm_pred,
-                    negated: false,
-                    succs: vec![via[0], via[1]],
-                };
+                term.succs = succs;
             }
-            raw.remove(&cterm_succs[0]);
-            raw.remove(&cterm_succs[1]);
+            raw.remove(&first);
+            raw.remove(&second);
             raw.remove(&join);
             return true;
         }
         false
     }
 
-    while fold_materialized(&mut raw, entry, &address_taken) {}
+    while !has_traps && fold_materialized(&mut raw, entry, &address_taken) {}
 
     // -- final DFS renumber + predecessor lists -------------------------------
     // Python pushes successors reversed so the first successor is visited
@@ -1540,16 +1493,34 @@ pub fn lift(
     }
     // preds: distinct canonical predecessor ids per block, ascending.
     let mut preds_list: Vec<HashSet<u32>> = vec![HashSet::new(); blocks.len()];
-    for (i, b) in blocks.iter().enumerate() {
-        let mut distinct: Vec<u32> = Vec::new();
-        for &s in &b.term.succs {
-            if !distinct.contains(&s) {
-                distinct.push(s);
-            }
-        }
-        for s in distinct {
+    for (i, block) in blocks.iter().enumerate() {
+        for &s in &block.term.succs {
             preds_list[s as usize].insert(i as u32);
         }
+    }
+
+    // Catch history and the exception-register definition belong only to
+    // the exceptional edge. Split it if the target has another way in.
+    for i in 0..blocks.len() {
+        if blocks[i].term.kind != "trap" {
+            continue;
+        }
+        let body = blocks[i].term.succs[0];
+        let handler = blocks[i].term.succs[1];
+        if handler != 0 && handler != body && preds_list[handler as usize].len() == 1 {
+            continue;
+        }
+        let pad = blocks.len() as u32;
+        let mut block = Block::new(u32::MAX);
+        block.term.kind = "jump";
+        block.term.succs.push(handler);
+        blocks.push(block);
+        blocks[i].term.succs[1] = pad;
+        preds_list.push(HashSet::from([i as u32]));
+        if body != handler {
+            preds_list[handler as usize].remove(&(i as u32));
+        }
+        preds_list[handler as usize].insert(pad);
     }
     let preds: Vec<Vec<u32>> = preds_list
         .into_iter()
@@ -1559,9 +1530,10 @@ pub fn lift(
             v
         })
         .collect();
-    let lifted = Lifted { blocks, preds, traps: HashMap::new() };
-    let mut lifted = lifted;
-    lifted.traps = trap_regions(&lifted);
+    let mut lifted = Lifted { blocks, preds, traps: HashMap::new() };
+    if has_traps {
+        lifted.traps = checked_trap_regions(&lifted)?;
+    }
     Ok(lifted)
 }
 
@@ -1569,11 +1541,14 @@ pub fn lift(
 // liveness / trap regions / reducibility
 // ---------------------------------------------------------------------------
 
-/// Kind tag -> operand bit width for `_decide` (`{3: 32, 4: 64}` in Python).
-fn kind_bits(kind: u8) -> u32 {
-    match kind {
-        3 => 32, // I32
-        4 => 64, // I64
+/// Widths whose ordering agrees across the JIT and the C backend.
+fn order_bits(pred: &str, operands: &[u32], kind_of: impl Fn(u32) -> u8) -> u32 {
+    let &[a, b] = operands else { return 0 };
+    match (pred, kind_of(a), kind_of(b)) {
+        ("slt" | "ult", 3, 3) => 32,
+        ("slt", 4, 4) => 64,
+        // C compares JULt/JUGte through a 32-bit unsigned cast even for I64.
+        // Narrow signed ordering also differs (C promotions vs. the JIT's CMP8/CMP16).
         _ => 0,
     }
 }
@@ -1653,27 +1628,26 @@ pub fn liveness(lifted: &Lifted) -> (Vec<HashSet<u32>>, Vec<HashSet<u32>>, Vec<H
     }
     let mut live_in: Vec<HashSet<u32>> = vec![HashSet::new(); n];
     let mut live_out: Vec<HashSet<u32>> = vec![HashSet::new(); n];
-    loop {
-        let mut changed = false;
-        for i in (0..n).rev() {
-            let mut out: HashSet<u32> = HashSet::new();
-            for &s in &blocks[i].term.succs {
-                out.extend(live_in[s as usize].iter().copied());
-            }
-            let mut new_set = use_[i].clone();
-            for &r in &out {
-                if !defs[i].contains(&r) {
-                    new_set.insert(r);
+    let mut worklist: Vec<usize> = (0..n).collect();
+    let mut queued = vec![true; n];
+    while let Some(i) = worklist.pop() {
+        queued[i] = false;
+        let out = &mut live_out[i];
+        out.clear();
+        for &s in &blocks[i].term.succs {
+            out.extend(live_in[s as usize].iter().copied());
+        }
+        let old_len = live_in[i].len();
+        live_in[i].extend(use_[i].iter().copied());
+        live_in[i].extend(out.difference(&defs[i]).copied());
+        if live_in[i].len() != old_len {
+            for &p in &lifted.preds[i] {
+                let p = p as usize;
+                if !queued[p] {
+                    queued[p] = true;
+                    worklist.push(p);
                 }
             }
-            live_out[i] = out;
-            if new_set != live_in[i] {
-                live_in[i] = new_set;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
         }
     }
     (live_in, live_out, defs)
@@ -1682,7 +1656,15 @@ pub fn liveness(lifted: &Lifted) -> (Vec<HashSet<u32>>, Vec<HashSet<u32>>, Vec<H
 /// For each `Trap`: the blocks it protects and the registers its handler
 /// needs that they write. Port of crashlink `trap_regions`.
 pub fn trap_regions(lifted: &Lifted) -> HashMap<u32, TrapInfo> {
+    checked_trap_regions(lifted).expect("trap nesting is validated by lift")
+}
+
+fn checked_trap_regions(lifted: &Lifted) -> Result<HashMap<u32, TrapInfo>, Unsupported> {
     let blocks = &lifted.blocks;
+    let trap_count = blocks.iter().filter(|b| b.term.kind == "trap").count();
+    if trap_count == 0 {
+        return Ok(HashMap::new());
+    }
     let (live_in, _live_out, defs) = liveness(lifted);
     let mut infos: HashMap<u32, TrapInfo> = HashMap::new();
     for (trap_id, block) in blocks.iter().enumerate() {
@@ -1694,9 +1676,12 @@ pub fn trap_regions(lifted: &Lifted) -> HashMap<u32, TrapInfo> {
         let handler = block.term.succs[1];
         let mut region: HashSet<u32> = HashSet::new();
         let mut written: HashSet<u32> = HashSet::new();
-        let mut seen: HashSet<(u32, u32)> = HashSet::new();
-        let mut stack: Vec<(u32, u32)> = vec![(body, 0)];
+        let mut seen = HashSet::new();
+        let mut stack = vec![(body, 0)];
         while let Some((cur, mut depth)) = stack.pop() {
+            if depth >= trap_count {
+                return Err(Unsupported("a loop re-enters a trap without leaving it".into()));
+            }
             if !seen.insert((cur, depth)) {
                 continue;
             }
@@ -1710,6 +1695,8 @@ pub fn trap_regions(lifted: &Lifted) -> HashMap<u32, TrapInfo> {
                 depth -= 1;
             }
             if cb.term.kind == "trap" {
+                // The exceptional edge of a nested trap defines its register.
+                written.insert(cb.term.regs[0]);
                 stack.push((cb.term.succs[0], depth + 1));
                 stack.push((cb.term.succs[1], depth));
             } else {
@@ -1723,7 +1710,7 @@ pub fn trap_regions(lifted: &Lifted) -> HashMap<u32, TrapInfo> {
         needed = needed.intersection(&written).copied().collect();
         infos.insert(trap_id, TrapInfo { region, needed });
     }
-    infos
+    Ok(infos)
 }
 
 /// Every edge that goes back in reverse post-order must lead to a block that

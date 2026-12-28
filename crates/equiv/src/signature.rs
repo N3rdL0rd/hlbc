@@ -24,7 +24,7 @@ use hlbc::Bytecode;
 
 use crate::digest;
 use crate::lift::{self, Lifted};
-use crate::names::Namer;
+use crate::names::{NameIndex, Namer};
 
 /// The behavioural signature of one function.
 #[derive(Clone, Debug)]
@@ -108,6 +108,7 @@ struct Inner {
     code: &'static Bytecode,
     strict: bool,
     ignore_positions: bool,
+    names: Arc<NameIndex>,
     /// findex -> signature (memoised).
     done: RwLock<HashMap<usize, Signature>>,
 }
@@ -154,13 +155,12 @@ impl Inner {
         })
     }
 
-    /// Digest for a lifted closure referenced by `func`: its own signature, or
-    /// the constant `"recursive"` when it is already being signed.
-    /// crashlink `_anon_digest`.
+    /// Digest for a lifted closure referenced by `func`. Reject recursive
+    /// closure graphs: a single marker would conflate different back edges.
     fn anon_digest(&self, func: &Function) -> Result<String, String> {
         let key = func.findex.0;
         if self.is_active(key) {
-            return Ok("recursive".to_string());
+            return Err("recursive lifted closure".to_string());
         }
         let sig = self.signature(func);
         match sig.digest {
@@ -210,7 +210,7 @@ impl Inner {
         // (crashlink raises `Unsupported` inside `build`; we defer it because
         // `Namer`'s digest callback returns `String`, not `Result`).
         let err_slot = Arc::new(Mutex::new(None::<String>));
-        let namer = Namer::new(self.code, Self::namer_digest(self, &err_slot));
+        let namer = Namer::with_index(self.names.clone(), Self::namer_digest(self, &err_slot));
 
         // INTEGRATE: lift signature is `lift(code, ops, regs: &[RefType],
         // namer)`; regs are the function's register RefTypes directly.
@@ -225,13 +225,13 @@ impl Inner {
         if let Some(e) = err_slot.lock().unwrap().take() {
             return fail(e);
         }
+        let type_index = namer.type_index(self.code, func.t.0);
         if namer.unstable.load(std::sync::atomic::Ordering::Relaxed) {
             return fail("a reference with no stable name".to_string());
         }
-        let type_index = namer.type_index(self.code, func.t.0);
         let header = format!(
             "v{}|strict={}|ip={}|type={}",
-            1,
+            3,
             self.strict as u8,
             self.ignore_positions as u8,
             type_index
@@ -285,6 +285,7 @@ impl<'a> Signer<'a> {
                 code,
                 strict,
                 ignore_positions,
+                names: Arc::new(NameIndex::new(code)),
                 done: RwLock::new(HashMap::new()),
             }),
             _p: PhantomData,
@@ -302,6 +303,7 @@ impl<'a> Signer<'a> {
                 code,
                 strict,
                 ignore_positions,
+                names: Arc::new(NameIndex::new(code)),
                 done: RwLock::new(HashMap::new()),
             }),
             _p: PhantomData,

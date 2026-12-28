@@ -180,7 +180,10 @@ impl ImageIndex {
             let fields = resolve_fields(code, obj);
             for (fid, findex) in &obj.bindings {
                 if fid.0 < fields.len() {
-                    field_map.insert(findex.0, (ti, fid.0));
+                    // HashMap iteration is unordered. Choose the last declaring
+                    // type and highest flattened slot for a multiply-bound function.
+                    let slot = field_map.entry(findex.0).or_insert((ti, fid.0));
+                    *slot = (*slot).max((ti, fid.0));
                 }
             }
         }
@@ -211,7 +214,12 @@ impl ImageIndex {
 /// The lazily-built per-image lookup index for `code`. Built once per image,
 /// shared across threads. It lives in the image, so it can never describe another one.
 pub fn image_index(code: &Bytecode) -> Arc<ImageIndex> {
-    code.image_index.get_or_init(|| Arc::new(ImageIndex::build(code))).clone()
+    Arc::clone(image_index_ref(code))
+}
+
+fn image_index_ref(code: &Bytecode) -> &Arc<ImageIndex> {
+    code.image_index
+        .get_or_init(|| Arc::new(ImageIndex::build(code)))
 }
 
 /// Resolve a findex to a [`FunPtr`] borrowed from `code`.
@@ -220,51 +228,55 @@ pub fn image_index(code: &Bytecode) -> Arc<ImageIndex> {
 /// function-only pool), NOT the findex — natives occupy findex slots too, so
 /// `functions().nth(i)` would be off by the native count.
 pub fn findex_fun<'a>(code: &'a Bytecode, findex: usize) -> Option<FunPtr<'a>> {
-    match image_index(code).findex(findex)? {
+    match image_index_ref(code).findex(findex)? {
         FunPtrOwned::Fun(i) => code.functions.get(i).map(FunPtr::Fun),
         FunPtrOwned::Native(i) => code.natives.get(i).map(FunPtr::Native),
     }
 }
 
-/// crashlink `full_func_name`: a qualified name for a function/native.
-/// `obj_name` resolves a type index to its dotted name; we approximate with the
-/// type's own name (equivalence's `Namer` applies `canonical_type` on top).
-pub fn full_func_name(code: &Bytecode, fun: FunPtr<'_>) -> String {
-    match fun {
-        FunPtr::Native(n) => format!("{}.{}", n.lib(code), n.name(code)),
-        FunPtr::Fun(f) => {
-            if let Some(parent) = f.parent {
-                if let Some(obj) = code.get(parent).as_obj() {
-                    let objname = obj.name(code);
-                    let fname = f.name(code);
-                    if !fname.is_empty() {
-                        return format!("{objname}.{fname}");
-                    }
-                }
-            }
-            let fname = f.name(code);
-            if fname.is_empty() {
-                "<none>".to_string()
-            } else {
-                fname.to_string()
-            }
-        }
+/// Find a function's declaring object and unqualified name. A proto takes
+/// precedence over a field binding; the flag is true for a proto.
+pub fn function_owner(code: &Bytecode, findex: usize) -> Option<(&TypeObj, &str, bool)> {
+    let index = image_index_ref(code);
+    if let Some((ti, proto)) = index.proto(findex) {
+        let owner = code.types.get(ti)?.as_obj()?;
+        return Some((owner, code.strings.get(proto.name.0)?.as_str(), true));
     }
+    let (ti, slot) = index.field(findex)?;
+    let owner = code.types.get(ti)?.as_obj()?;
+    let field = resolve_fields(code, owner).get(slot)?;
+    Some((owner, code.strings.get(field.name.0)?.as_str(), false))
+}
+
+fn function_name_parts<'a>(code: &'a Bytecode, fun: FunPtr<'_>) -> (Option<&'a str>, &'a str) {
+    match fun {
+        FunPtr::Native(n) => (
+            Some(code.strings[n.lib.0].as_str()),
+            code.strings[n.name.0].as_str(),
+        ),
+        FunPtr::Fun(f) => function_owner(code, f.findex.0)
+            .map_or((None, "<none>"), |(owner, name, _)| {
+                (Some(code.strings[owner.name.0].as_str()), name)
+            }),
+    }
+}
+
+fn qualify(owner: Option<&str>, name: &str) -> String {
+    match owner {
+        Some(owner) => format!("{owner}.{name}"),
+        None => name.to_owned(),
+    }
+}
+
+/// crashlink `full_func_name`: a qualified name for a function/native.
+pub fn full_func_name(code: &Bytecode, fun: FunPtr<'_>) -> String {
+    let (owner, name) = function_name_parts(code, fun);
+    qualify(owner, name)
 }
 
 /// crashlink `partial_func_name`: unqualified method/function name.
 pub fn partial_func_name(code: &Bytecode, fun: FunPtr<'_>) -> String {
-    match fun {
-        FunPtr::Native(n) => n.name(code).to_string(),
-        FunPtr::Fun(f) => {
-            let fname = f.name(code);
-            if fname.is_empty() {
-                "<none>".to_string()
-            } else {
-                fname.to_string()
-            }
-        }
-    }
+    function_name_parts(code, fun).1.to_owned()
 }
 
 /// crashlink `const_str`: the value of an initialized global constant String.
@@ -317,11 +329,11 @@ impl SearchIndex {
         let mut idx = SearchIndex::default();
         for fun in code.functions() {
             let findex = fun.findex().0;
-            let full = full_func_name(code, fun);
-            let partial = partial_func_name(code, fun);
+            let (owner, partial) = function_name_parts(code, fun);
+            let full = qualify(owner, partial);
             idx.all.push(findex);
             idx.full.entry(full.clone()).or_default().push(findex);
-            idx.partial.entry(partial).or_default().push(findex);
+            idx.partial.entry(partial.to_owned()).or_default().push(findex);
             idx.findex_to_full.insert(findex, full);
         }
         idx
@@ -337,6 +349,14 @@ impl SearchIndex {
             .get(query)
             .map(|v| v.iter().filter_map(|&f| self.resolve(code, f)).collect())
             .unwrap_or_default()
+    }
+
+    /// Resolve a full name only if exactly one function or native has that name.
+    pub fn find_unique<'a>(&self, code: &'a Bytecode, name: &str) -> Option<FunPtr<'a>> {
+        let &[findex] = self.full.get(name)?.as_slice() else {
+            return None;
+        };
+        self.resolve(code, findex)
     }
 
     /// Exact unqualified-name match.

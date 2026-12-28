@@ -1,37 +1,24 @@
-//! Image-independent names for the things an opcode refers to.
-//!
-//! Port of `crashlink.equivalence.names`. Two bytecode images number their types,
-//! functions, globals and fields differently even when they come from the same
-//! program. A signature can only be compared across images if every reference is
-//! replaced by something that does not depend on the numbering: a name, or,
-//! where a thing has no name, a description of what it is. Whenever no stable
-//! description exists the name carries the raw index and is marked `unstable`;
-//! such a signature is only ever equal to one from an image that numbers things
-//! the same way, which keeps the comparison sound.
+//! Image-independent names for the things an opcode refers to. If a reference
+//! has no stable name, the fallback carries its raw index and marks the namer
+//! unstable so the enclosing function is not signed.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use hlbc::index::{
-    const_str, findex_fun, full_func_name, proto_by_pindex, resolve_fields, type_kind_name,
-};
-use hlbc::types::{FunPtr, Function, Type};
+use hlbc::index::{findex_fun, function_owner, type_kind_name};
+use hlbc::opcodes::Opcode;
+use hlbc::types::{FunPtr, Function, ObjField, ObjProto, Type, TypeObj};
 use hlbc::{Bytecode, Resolve};
 
 /// Kinds whose values are integers of some width, as opposed to floats, objects
-/// or dynamic values. crashlink `Type.Kind` numbering: VOID=0, U8=1, U16=2,
-/// I32=3, I64=4, F32=5, F64=6, BOOL=7, BYTES=8, DYN=9, FUN=10, OBJ=11, ARRAY=12,
-/// TYPETYPE=13, REF=14, VIRTUAL=15, DYNOBJ=16, ABSTRACT=17, ENUM=18, NULL=19,
-/// METHOD=20, STRUCT=21, PACKED=22.
-pub const INT_KINDS: &[u8] = &[1, 2, 3, 4, 7]; // U8 U16 I32 I64 Bool
-pub const FLOAT_KINDS: &[u8] = &[5, 6]; // F32 F64
+/// or dynamic values, using crashlink's `Type.Kind` numbering.
+pub const INT_KINDS: &[u8] = &[1, 2, 3, 4, 7];
+pub const FLOAT_KINDS: &[u8] = &[5, 6];
 pub const VOID_KIND: u8 = 0;
 
 /// The `Type.Kind` tag for a [`Type`], matching crashlink's `TYPEDEFS` order.
-/// crashlink stores the kind as a serialised int on `Type`; hlbc's `Type` enum
-/// carries the same information in its variant, so we derive the tag here.
-/// Note: `Type::Struct` shares crashlink's `Obj` definition class in the
-/// TYPEDEFS list under kind 21 — we follow the enum's own numbering exactly as
-/// `type_kind_name` does.
 pub fn kind_of_type(ty: &Type) -> u8 {
     match ty {
         Type::Void => 0,
@@ -63,545 +50,631 @@ pub fn kind_of_type(ty: &Type) -> u8 {
 /// Whether a dotted name ends in the capture-context enum name the renderer
 /// gives an anonymous closure's context (`__ClosureCtx_` plus its type index).
 pub fn is_closure_ctx_name(name: &str) -> bool {
-    let last = name.rsplit('.').next().unwrap_or(name);
-    let last = last.trim_start_matches('$');
-    let bytes = last.as_bytes();
-    let prefix = b"__ClosureCtx_";
-    if !last.starts_with("__ClosureCtx_") {
-        return false;
-    }
-    let digits = &bytes[prefix.len()..];
-    !digits.is_empty() && digits.iter().all(|b| b.is_ascii_digit())
+    let last = name.rsplit('.').next().unwrap_or(name).trim_start_matches('$');
+    last.strip_prefix("__ClosureCtx_")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Strip the static marker `$` from the last dotted segment of a name.
-fn destatic(name: &str) -> String {
-    match name.rfind('.') {
-        Some(dot) => {
-            let (head, last) = name.split_at(dot + 1);
-            format!("{}{}", head, last.trim_start_matches('$'))
+fn destatic(name: &str) -> Cow<'_, str> {
+    match name.rsplit_once('.') {
+        Some((head, last)) if last.starts_with('$') => {
+            Cow::Owned(format!("{head}.{}", last.trim_start_matches('$')))
         }
-        None => name.trim_start_matches('$').to_string(),
+        _ => Cow::Borrowed(name.trim_start_matches('$')),
     }
 }
 
-/// Stable names for the references of one bytecode image.
-///
-/// `function_digest` is called for functions that have no name (lifted
-/// closures): it must return a digest of the function's body, e.g. from the
-/// equivalence `signature` machinery. `Arc` is used so a `Namer` can be shared
-/// cheaply across rayon workers; interior caches are behind a lock.
-pub struct Namer {
-    /// The image being named. Kept as a raw pointer-free `Arc<Bytecode>`? No —
-    /// callers pass `&Bytecode`; we store nothing and take `code` per call like
-    /// crashlink does via `self.code`. To keep the API ergonomic we store the
-    /// reference's lifetime via a borrowed pointer is unsound; instead callers
-    /// pass `&Bytecode` to every method (matching crashlink's `namer.code`
-    /// usage in lift.py which reaches for `namer.code` directly).
-    /// Set when a name had to fall back to a raw index. Interior-mutable so
-    /// `&self` methods can record it (crashlink mutates `namer.unstable` from
-    /// `&self`-equivalent call sites).
-    pub unstable: std::sync::atomic::AtomicBool,
-
-    function_digest: Box<dyn Fn(&Function) -> String + Send + Sync>,
-
-    // Per-image caches, filled lazily on first use.
-    inner: std::sync::OnceLock<Inner>,
+fn public_spelling(name: &str) -> Option<Cow<'_, str>> {
+    let (module, last) = name.rsplit_once('.')?;
+    let (pkg, module) = module.rsplit_once('.').unwrap_or(("", module));
+    if !module.starts_with('_') || module.len() == 1 {
+        return None;
+    }
+    Some(if pkg.is_empty() {
+        Cow::Borrowed(last)
+    } else {
+        Cow::Owned(format!("{pkg}.{last}"))
+    })
 }
 
-struct Inner {
-    /// type index -> canonical type description (crashlink `_types`).
-    types: std::sync::Mutex<HashMap<usize, String>>,
-    /// type indices currently being resolved (recursion guard).
-    active: std::sync::Mutex<HashSet<usize>>,
-    /// gindex -> children Obj type indices (crashlink `_children`, keyed by
-    /// type index of the super). We store `(super_tindex, child_tindex)` pairs
-    /// flattened for a simple adjacency walk; see `subclasses`.
-    children: Option<HashMap<usize, Vec<usize>>>,
-    /// All raw + destatic'd type names in the image (crashlink `_type_names`).
+#[derive(Default)]
+struct TypeNames {
+    acyclic: HashMap<usize, String>,
+    roots: HashMap<usize, String>,
+}
+
+#[derive(Default)]
+struct TypeWalk {
+    active: HashMap<usize, usize>,
+    labels: HashMap<usize, usize>,
+    backrefs: usize,
+}
+
+#[derive(Clone)]
+struct MethodTargets {
+    base: Option<usize>,
+    implementations: Arc<[usize]>,
+}
+
+struct SlotName<'a> {
+    owner: &'a str,
+    name: &'a str,
+    occurrence: usize,
+}
+
+type SlotNames = Arc<HashMap<usize, String>>;
+type SlotCache = RwLock<HashMap<usize, SlotNames>>;
+
+fn qualified_slot(owner: &str, name: &str, occurrence: usize) -> String {
+    format!("{owner}::{name}#{occurrence}")
+}
+
+/// Immutable image metadata and shared, context-independent query caches.
+pub(crate) struct NameIndex {
     type_names: HashSet<String>,
-    /// type index -> owning TypeObj index for subclass lookup.
-    index_of: HashMap<usize, usize>,
+    type_indices: HashMap<usize, usize>,
+    children: HashMap<usize, Vec<usize>>,
+    types: RwLock<TypeNames>,
+    methods: RwLock<HashMap<(usize, i32), MethodTargets>>,
+    fields: SlotCache,
+    method_names: SlotCache,
+    global_owners: HashMap<usize, Vec<usize>>,
+    globals: OnceLock<HashMap<usize, Vec<String>>>,
+}
+
+impl NameIndex {
+    pub(crate) fn new(code: &Bytecode) -> Self {
+        let mut type_names = HashSet::new();
+        let mut private = HashMap::<String, String>::new();
+        let mut type_indices = HashMap::new();
+        let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut global_owners: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (i, ty) in code.types.iter().enumerate() {
+            let global = match ty {
+                Type::Obj(obj) | Type::Struct(obj) => obj.global.0,
+                Type::Enum { global, .. } => global.0,
+                _ => 0,
+            };
+            if global != 0 && global <= code.globals.len() {
+                global_owners.entry(global - 1).or_default().push(i);
+            }
+            let name = match ty {
+                Type::Obj(obj) | Type::Struct(obj) => {
+                    type_indices.insert(ty as *const Type as usize, i);
+                    if let Some(sup) = obj.super_ {
+                        children.entry(sup.0).or_default().push(i);
+                    }
+                    obj.name
+                }
+                Type::Abstract { name } | Type::Enum { name, .. } => *name,
+                Type::Virtual { .. } => {
+                    type_indices.insert(ty as *const Type as usize, i);
+                    continue;
+                }
+                _ => continue,
+            };
+            let Some(raw) = code.strings.get(name.0) else { continue };
+            let name = destatic(raw.as_str());
+            if let Some(public) = public_spelling(&name) {
+                match private.entry(public.into_owned()) {
+                    Entry::Vacant(entry) => { entry.insert(name.to_string()); }
+                    Entry::Occupied(entry) if entry.get() != name.as_ref() => {
+                        type_names.insert(entry.key().clone());
+                    }
+                    Entry::Occupied(_) => {}
+                }
+            }
+            type_names.insert(name.into_owned());
+        }
+        Self {
+            type_names,
+            type_indices,
+            children,
+            types: RwLock::default(),
+            methods: RwLock::default(),
+            fields: RwLock::default(),
+            method_names: RwLock::default(),
+            global_owners,
+            globals: OnceLock::new(),
+        }
+    }
+}
+
+/// Stable names for one bytecode image. Queries must use the same, unmodified
+/// image used at construction. The digest callback signs unnamed functions.
+pub struct Namer {
+    pub unstable: AtomicBool,
+    function_digest: Box<dyn Fn(&Function) -> String + Send + Sync>,
+    index: Arc<NameIndex>,
 }
 
 impl Namer {
-    /// `code` is used once at construction to harvest `_type_names`.
     pub fn new<F>(code: &Bytecode, function_digest: F) -> Self
     where
         F: Fn(&Function) -> String + Send + Sync + 'static,
     {
-        let mut type_names = HashSet::new();
-        for ty in &code.types {
-            let name = match ty {
-                Type::Obj(obj) => Some(obj.name(code).to_string()),
-                Type::Struct(obj) => Some(obj.name(code).to_string()),
-                Type::Abstract { name } => Some(code.get(*name).to_string()),
-                Type::Enum { name, .. } => Some(code.get(*name).to_string()),
-                _ => None,
-            };
-            if let Some(raw) = name {
-                type_names.insert(raw.clone());
-                type_names.insert(destatic(&raw));
-            }
-        }
-        // `_children`: map super type index -> child Obj type indices.
-        let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
-        let index_of: HashMap<usize, usize> = HashMap::new();
-        for (ti, ty) in code.types.iter().enumerate() {
-            let obj = match ty {
-                Type::Obj(o) | Type::Struct(o) => Some(o),
-                _ => None,
-            };
-            if let Some(obj) = obj {
-        // `_children`: crashlink keys subclasses by the identity of the super
-        // `Obj` definition; in hlbc the `TypeObj` is inline in `Type`, so the
-        // super `RefType.0` *is* the type index we key by.
-                if let Some(sup) = obj.super_ {
-                    // Resolve super RefType -> its type index (RefType.0 is the
-                    // index into code.types).
-                    children.entry(sup.0).or_default().push(ti);
-                }
-            }
-        }
-        Self {
-            unstable: std::sync::atomic::AtomicBool::new(false),
-            function_digest: Box::new(function_digest),
-            inner: std::sync::OnceLock::from(Inner {
-                types: std::sync::Mutex::new(HashMap::new()),
-                active: std::sync::Mutex::new(HashSet::new()),
-                children: Some(children),
-                type_names,
-                index_of,
-            }),
-        }
+        Self::with_index(Arc::new(NameIndex::new(code)), function_digest)
     }
 
-    fn inner(&self) -> &Inner {
-        self.inner.get().expect("Namer inner not initialised")
+    pub(crate) fn with_index<F>(index: Arc<NameIndex>, function_digest: F) -> Self
+    where
+        F: Fn(&Function) -> String + Send + Sync + 'static,
+    {
+        Self { unstable: AtomicBool::new(false), function_digest: Box::new(function_digest), index }
     }
 
-    /// A type name with a private module segment dropped, when that is provably
-    /// the same type: `pkg._Mod.Name` is the private `Name` of module `Mod`, the
-    /// same declaration spelled `pkg.Name` when it is public in its own module.
-    /// The segment is dropped only when the stripped name denotes no other type
-    /// in this image, so a private and a public type of one short name in one
-    /// image are never merged.
+    /// Omit a private module segment only if its public spelling is unclaimed
+    /// by a public type or by a private type from another module.
     pub fn canonical_type(&self, name: &str) -> String {
-        let parts: Vec<&str> = name.split('.').collect();
-        if parts.len() >= 2 {
-            let penultimate = parts[parts.len() - 2];
-            if penultimate.starts_with('_') && penultimate.len() > 1 {
-                let stripped = format!(
-                    "{}.{}",
-                    parts[..parts.len() - 2].join("."),
-                    parts[parts.len() - 1]
-                );
-                // crashlink: ".".join([*parts[:-2], parts[-1]]) — when there are
-                // exactly 2 parts this is just the last segment.
-                let stripped = if parts.len() == 2 {
-                    parts[parts.len() - 1].to_string()
-                } else {
-                    stripped
-                };
-                if !self.inner().type_names.contains(&stripped)
-                    && !self.inner().type_names.contains(&destatic(&stripped))
-                {
-                    return stripped;
-                }
-            }
-        }
-        name.to_string()
+        self.canonical(name).into_owned()
     }
 
-    // -- types ----------------------------------------------------------------
-
-    /// `code.types[index]` described canonically; recursive types yield
-    /// `rec@<index>`.
-    pub fn type_index(&self, code: &Bytecode, index: usize) -> String {
-        if let Some(cached) = self.inner().types.lock().unwrap().get(&index) {
-            return cached.clone();
+    fn canonical<'a>(&self, name: &'a str) -> Cow<'a, str> {
+        match public_spelling(name) {
+            Some(public) if !self.index.type_names.contains(destatic(&public).as_ref()) => public,
+            _ => Cow::Borrowed(name),
         }
+    }
+
+    /// Name recursive types by their position in the current structural walk,
+    /// never by their type-table index. Only acyclic names are reusable within
+    /// a different root's walk; completed recursive subgraphs get local labels.
+    pub fn type_index(&self, code: &Bytecode, index: usize) -> String {
+        self.type_index_walk(code, index, &mut TypeWalk::default())
+    }
+
+    fn type_index_walk(&self, code: &Bytecode, index: usize, walk: &mut TypeWalk) -> String {
+        let depth = walk.active.len();
         {
-            let mut active = self.inner().active.lock().unwrap();
-            if !active.insert(index) {
-                return format!("rec@{index}");
+            let cache = self.index.types.read().unwrap();
+            if let Some(text) = cache.acyclic.get(&index).or_else(|| {
+                if depth == 0 { cache.roots.get(&index) } else { None }
+            }) {
+                return text.clone();
             }
         }
-        let text = self.type_(code, &code.types[index]);
-        self.inner().active.lock().unwrap().remove(&index);
-        self.inner()
-            .types
-            .lock()
-            .unwrap()
-            .insert(index, text.clone());
+        if let Some(active) = walk.active.get(&index) {
+            walk.backrefs += 1;
+            return format!("rec^{}", depth - 1 - active);
+        }
+        if let Some(label) = walk.labels.get(&index) {
+            walk.backrefs += 1;
+            return format!("#{label}");
+        }
+        let before = walk.backrefs;
+        walk.active.insert(index, depth);
+        let text = self.describe_type(code, &code.types[index], |i| self.type_index_walk(code, i, walk));
+        walk.active.remove(&index);
+        if before == walk.backrefs {
+            self.index.types.write().unwrap().acyclic.insert(index, text.clone());
+        } else if depth == 0 {
+            self.index.types.write().unwrap().roots.insert(index, text.clone());
+        } else {
+            let label = walk.labels.len();
+            walk.labels.insert(index, label);
+            return format!("#{label}={text}");
+        }
         text
     }
 
-    /// Describe a [`Type`] canonically (crashlink `Namer.type`).
     pub fn type_(&self, code: &Bytecode, ty: &Type) -> String {
+        self.describe_type(code, ty, |i| self.type_index(code, i))
+    }
+
+    fn describe_type(&self, code: &Bytecode, ty: &Type, mut name_index: impl FnMut(usize) -> String) -> String {
         match ty {
-            Type::Obj(obj) => format!("obj:{}", self.canonical_type(&obj.name(code).to_string())),
-            // crashlink `Struct(Obj)` IS an `Obj` subclass, so `isinstance(defn,
-            // Obj)` is true and Struct renders exactly like Obj.
-            Type::Struct(obj) => {
-                format!("obj:{}", self.canonical_type(&obj.name(code).to_string()))
+            Type::Obj(obj) | Type::Struct(obj) => {
+                format!("obj:{}", self.canonical(obj.name(code).as_str()))
             }
+            Type::Enum { name, .. } if name.is_null() => "enum:__ClosureCtx".to_string(),
             Type::Enum { name, .. } => {
-                let raw = code.get(*name).to_string();
-                // An anonymous capture context has no name in the original
-                // (its name index reads whatever string sits first in the
-                // table), and the renderer's spelling carries its type index,
-                // which differs between images. One token for all of them.
-                if name.is_null() || is_closure_ctx_name(&raw) {
+                let name = code.get(*name);
+                if is_closure_ctx_name(name.as_str()) {
                     "enum:__ClosureCtx".to_string()
                 } else {
-                    format!("enum:{}", self.canonical_type(&raw))
+                    format!("enum:{}", self.canonical(name.as_str()))
                 }
             }
-            Type::Abstract { name } => {
-                format!("abs:{}", self.canonical_type(&code.get(*name).to_string()))
+            Type::Abstract { name } => format!("abs:{}", self.canonical(code.get(*name).as_str())),
+            Type::Fun(fun) | Type::Method(fun) => {
+                let args: Vec<_> = fun.args.iter().map(|arg| name_index(arg.0)).collect();
+                format!("fun({})->{}", args.join(","), name_index(fun.ret.0))
             }
-            Type::Fun(fun) => {
-                let args: Vec<String> = fun
-                    .args
-                    .iter()
-                    .map(|a| self.type_index(code, a.0))
-                    .collect();
-                format!("fun({})->{}", args.join(","), self.type_index(code, fun.ret.0))
-            }
-            // crashlink `Method(Fun)` IS a `Fun` subclass, so it takes the Fun
-            // branch and renders `fun(args)->ret` identically.
-            Type::Method(fun) => {
-                let args: Vec<String> = fun
-                    .args
-                    .iter()
-                    .map(|a| self.type_index(code, a.0))
-                    .collect();
-                format!("fun({})->{}", args.join(","), self.type_index(code, fun.ret.0))
-            }
-            Type::Ref(inner) => format!("Ref({})", self.type_index(code, inner.0)),
-            Type::Null(inner) => format!("Null({})", self.type_index(code, inner.0)),
-            Type::Packed(inner) => format!("Packed({})", self.type_index(code, inner.0)),
+            Type::Ref(inner) => format!("Ref({})", name_index(inner.0)),
+            Type::Null(inner) => format!("Null({})", name_index(inner.0)),
+            Type::Packed(inner) => format!("Packed({})", name_index(inner.0)),
             Type::Virtual { fields } => {
-                let mut items: Vec<String> = fields
-                    .iter()
-                    .map(|f| {
-                        format!(
-                            "{}:{}",
-                            f.name(code),
-                            self.type_index(code, f.t.0)
-                        )
-                    })
-                    .collect();
-                items.sort();
+                // Assign recursive labels in name order, not field-table order.
+                let mut fields: Vec<_> = fields.iter().map(|f| (code.strings[f.name.0].as_str(), f.t.0)).collect();
+                fields.sort_by_key(|&(name, _)| name);
+                // Duplicate names cannot identify a slot: retain their relative
+                // order rather than sort by image-local type index.
+                let items: Vec<_> = fields.into_iter().map(|(name, i)| format!("{name}:{}", name_index(i))).collect();
                 format!("virt{{{}}}", items.join(","))
             }
             other => type_kind_name(other).to_string(),
         }
     }
 
-    /// The kind tag of a type-table entry (crashlink `kind_of`).
     pub fn kind_of(&self, code: &Bytecode, index: usize) -> u8 {
         kind_of_type(&code.types[index])
     }
 
-    // -- functions ------------------------------------------------------------
-
-    /// A callee: its name if it has one, else the signature of its body (a
-    /// lifted closure). Returns the token tuple flattened to owned strings —
-    /// callers that need the tuple shape can split on the first element; we
-    /// return `(tag, payload...)` as a `Vec<String>`-free fixed form:
-    /// `(String, String)` where the second is empty for single-token results.
-    /// To keep crashlink's exact tuple semantics we return a small enum-free
-    /// representation: `Vec<String>` matching the Python tuple.
+    /// A callee's qualified name, or its body digest for a lifted closure.
     pub fn function(&self, code: &Bytecode, findex: usize) -> Vec<String> {
-        let Some(target) = findex_fun(code, findex) else {
-            self.unstable.store(true, std::sync::atomic::Ordering::Relaxed);
-            return vec!["fn?".to_string(), findex.to_string()];
-        };
-        if let FunPtr::Native(_) = target {
-            return vec!["native".to_string(), full_func_name(code, target)];
-        }
-        let name = full_func_name(code, target);
-        let name = match name.rfind('.') {
-            Some(dot) => {
-                let (owner, meth) = name.split_at(dot);
-                format!("{}.{}", self.canonical_type(owner), &meth[1..])
+        match findex_fun(code, findex) {
+            None => {
+                self.unstable.store(true, Ordering::Relaxed);
+                vec!["fn?".to_string(), findex.to_string()]
             }
-            None => name,
-        };
-        // `__anon_N` is what decompiled output calls a lifted closure; the
-        // original has no name for it, so a closure is always identified by
-        // what it does.
-        let last = name.rsplit('.').next().unwrap_or(&name);
-        if name != "<none>" && !last.starts_with("__anon_") {
-            return vec!["fn".to_string(), name];
-        }
-        let digest = (self.function_digest)(target.as_fn().expect("FunPtr::Fun"));
-        vec!["anon".to_string(), digest]
-    }
-
-    /// Every class below `defn`'s type in the image (crashlink `_subclasses`).
-    /// Iterative DFS over the children adjacency; `defn` is identified by the
-    /// type index of the `TypeObj` that owns it — since hlbc inlines TypeObj
-    /// into `Type`, we find the index by scanning `code.types` for the Obj
-    /// whose name+super match is overkill; instead callers pass the type index.
-    /// This helper takes the *type index* of the Obj definition.
-    fn subclasses(&self, _code: &Bytecode, defn_tindex: usize) -> Vec<usize> {
-        let inner = self.inner();
-        let Some(children) = &inner.children else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        let mut stack: Vec<usize> = children.get(&defn_tindex).cloned().unwrap_or_default();
-        while let Some(ti) = stack.pop() {
-            out.push(ti);
-            if let Some(more) = children.get(&ti) {
-                stack.extend(more.iter().copied());
-            }
-        }
-        out
-    }
-
-    /// The function a method call on `obj_type` runs, if no class below it
-    /// overrides the method (crashlink `devirtualise`). `obj_type` is the
-    /// receiver's [`Type`]; `field` is the vtable `pindex`.
-    pub fn devirtualise(
-        &self,
-        code: &Bytecode,
-        obj_type: &Type,
-        field: i32,
-    ) -> Option<Vec<String>> {
-        let obj = match obj_type {
-            Type::Obj(o) | Type::Struct(o) => o,
-            _ => return None,
-        };
-        let proto = proto_by_pindex(code, obj, field)?;
-        let proto_name = proto.name(code).to_string();
-        let proto_findex = proto.findex.0;
-        // Find this obj's own type index for the children walk. We locate the
-        // TypeObj by pointer identity within code.types.
-        let defn_tindex = code
-            .types
-            .iter()
-            .position(|t| match t {
-                Type::Obj(o) | Type::Struct(o) => std::ptr::eq(o, obj),
-                _ => false,
-            })
-            .unwrap_or(usize::MAX);
-        if defn_tindex != usize::MAX {
-            for sub_ti in self.subclasses(code, defn_tindex) {
-                if let Type::Obj(sub) | Type::Struct(sub) = &code.types[sub_ti] {
-                    for other in &sub.protos {
-                        if other.name(code).as_str() == proto_name
-                            && other.findex.0 != proto_findex
-                        {
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
-        Some(self.function(code, proto_findex))
-    }
-
-    /// Every function a method call on `obj_type` could run: the proto resolved
-    /// on `obj_type` itself and on every class below it (crashlink's
-    /// `_subclasses` walk used by `devirtualise`, but returning all candidates
-    /// rather than giving up when one differs). `field` is the vtable `pindex`.
-    /// Empty when `obj_type` is not an object type or the method is unknown.
-    pub fn method_impls(&self, code: &Bytecode, obj_type: &Type, field: i32) -> Vec<usize> {
-        let obj = match obj_type {
-            Type::Obj(o) | Type::Struct(o) => o,
-            _ => return Vec::new(),
-        };
-        let defn_tindex = code
-            .types
-            .iter()
-            .position(|t| match t {
-                Type::Obj(o) | Type::Struct(o) => std::ptr::eq(o, obj),
-                _ => false,
-            });
-        let Some(defn_tindex) = defn_tindex else {
-            return Vec::new();
-        };
-        let mut out: Vec<usize> = Vec::new();
-        let mut seen: HashSet<usize> = HashSet::new();
-        let mut stack = vec![defn_tindex];
-        stack.extend(self.subclasses(code, defn_tindex));
-        while let Some(ti) = stack.pop() {
-            let (Type::Obj(o) | Type::Struct(o)) = &code.types[ti] else {
-                continue;
-            };
-            if let Some(proto) = proto_by_pindex(code, o, field) {
-                if seen.insert(proto.findex.0) {
-                    out.push(proto.findex.0);
-                }
-            }
-        }
-        out
-    }
-
-    /// The name a CallMethod/CallThis `field` operand addresses on a receiver
-    /// of `obj_type` (crashlink `method`).
-    pub fn method(&self, code: &Bytecode, obj_type: &Type, field: i32) -> String {
-        match obj_type {
-            Type::Obj(obj) | Type::Struct(obj) => {
-                if let Some(proto) = proto_by_pindex(code, obj, field) {
-                    return proto.name(code).to_string();
-                }
-            }
-            Type::Virtual { fields } => {
-                if field >= 0 && (field as usize) < fields.len() {
-                    return fields[field as usize].name(code).to_string();
-                }
-            }
-            _ => {}
-        }
-        self.unstable.store(true, std::sync::atomic::Ordering::Relaxed);
-        format!("field{field}")
-    }
-
-    /// The name a Field/GetThis `field` operand addresses on `obj_type`
-    /// (crashlink `field`).
-    pub fn field(&self, code: &Bytecode, obj_type: &Type, field: usize) -> String {
-        match obj_type {
-            Type::Obj(obj) | Type::Struct(obj) => {
-                let fields = resolve_fields(code, obj);
-                if let Some(f) = fields.get(field) {
-                    return f.name(code).to_string();
-                }
-            }
-            Type::Virtual { fields } => {
-                if let Some(f) = fields.get(field) {
-                    return f.name(code).to_string();
-                }
-            }
-            _ => {}
-        }
-        self.unstable.store(true, std::sync::atomic::Ordering::Relaxed);
-        format!("field{field}")
-    }
-
-    // -- globals --------------------------------------------------------------
-
-    /// A global: a string constant by its text, a constant object by its
-    /// contents, a class or enum holder by its type (crashlink `global_`).
-    /// `gindex` indexes `code.globals` / `code.types` via the global's RefType.
-    ///
-    /// Returns the token tuple as a `Vec<String>`: `("str", text)`,
-    /// `("const", desc, repr)`, `("global", desc)`, or `("global?", desc,
-    /// gindex)`.
-    pub fn global_(&self, code: &Bytecode, gindex: usize) -> Vec<String> {
-        // crashlink: `code.global_types[gindex]` is a tIndex; hlbc stores
-        // `globals: Vec<RefType>` where RefType.0 is the type index.
-        let Some(global_ty) = code.globals.get(gindex) else {
-            self.unstable.store(true, std::sync::atomic::Ordering::Relaxed);
-            return vec![
-                "global?".to_string(),
-                "?".to_string(),
-                gindex.to_string(),
-            ];
-        };
-        let desc = self.type_index(code, global_ty.0);
-        let ty = code.get(*global_ty);
-        let defn_obj = ty.get_type_obj();
-
-        // `initialized_globals`: crashlink resolves constants into per-global
-        // dicts. hlbc stores `globals_initializers: HashMap<RefGlobal, usize>`
-        // mapping to `constants[ci]` whose `fields` are constant-pool indices.
-        // We reconstruct the same `(name -> value)` items crashlink builds.
-        let initial = code
-            .globals_initializers
-            .iter()
-            .find(|(rg, _)| rg.0 == gindex)
-            .map(|(_, &ci)| {
-                code.constants
-                    .as_ref()
-                    .and_then(|cs| cs.get(ci))
-                    .map(|c| (ci, c))
-            });
-
-        if let Some(Some((_ci, cdef))) = initial.as_ref() {
-            // String constant fast path.
-            if let Some(obj) = defn_obj {
-                if obj.name(code).as_str() == "String" {
-                    if let Ok(s) = const_str(code, gindex) {
-                        return vec!["str".to_string(), s];
-                    }
-                }
-            }
-            // Constant object contents: resolve each field's value the way
-            // crashlink's `init_globals` does.
-            if let Some(obj) = defn_obj {
-                let fields = resolve_fields(code, obj);
-                let mut items: Vec<(String, String)> = Vec::new();
-                for (i, &pool_idx) in cdef.fields.iter().enumerate() {
-                    let Some(f) = fields.get(i) else { break };
-                    let fname = f.name(code).to_string();
-                    let fty = code.get(f.t);
-                    let value = match fty {
-                        Type::I32 | Type::UI8 | Type::UI16 | Type::I64 => code
-                            .ints
-                            .get(pool_idx)
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| pool_idx.to_string()),
-                        Type::F32 | Type::F64 => code
-                            .floats
-                            .get(pool_idx)
-                            .map(|v| {
-                                // crashlink repr() of a Python float.
-                                let v = *v;
-                                if v.fract() == 0.0 && v.is_finite() {
-                                    format!("{v:.1}")
-                                } else {
-                                    format!("{v}")
+            Some(FunPtr::Native(n)) => vec!["native".to_string(), format!("{}.{}", n.lib(code), n.name(code))],
+            Some(FunPtr::Fun(fun)) => {
+                if let Some((owner, name, is_proto)) = function_owner(code, findex) {
+                    if !name.rsplit('.').next().unwrap_or(name).starts_with("__anon_") {
+                        let owner_name = self.canonical(code.strings[owner.name.0].as_str());
+                        let mut proto_count = 0;
+                        let mut proto_ordinal = 0;
+                        for proto in &owner.protos {
+                            if code.strings[proto.name.0].as_str() == name {
+                                if proto.findex.0 == findex {
+                                    proto_ordinal = proto_count;
                                 }
-                            })
-                            .unwrap_or_else(|| pool_idx.to_string()),
-                        Type::Bytes => code
-                            .strings
-                            .get(pool_idx)
-                            .map(|s| format!("b{:?}", s.as_str()))
-                            .unwrap_or_else(|| pool_idx.to_string()),
-                        _ => pool_idx.to_string(),
-                    };
-                    items.push((fname, value));
+                                proto_count += 1;
+                            }
+                        }
+                        let mut binding_count = 0;
+                        let mut binding_ordinal = 0;
+                        if !owner.bindings.is_empty() {
+                            let selected = if is_proto { None } else {
+                                hlbc::index::image_index(code).field(findex).map(|(_, slot)| slot)
+                            };
+                            if let Some(fields) = object_fields(code, owner) {
+                                for slot in owner.bindings.keys() {
+                                    if fields.get(slot.0).is_some_and(|f| code.strings[f.name.0].as_str() == name) {
+                                        binding_count += 1;
+                                        if selected.is_some_and(|s| slot.0 < s) {
+                                            binding_ordinal += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let qualified = if proto_count + binding_count > 1 {
+                            let (kind, ordinal) = if is_proto { ("proto", proto_ordinal) } else { ("binding", binding_ordinal) };
+                            qualified_slot(&format!("{owner_name}:{kind}"), name, ordinal)
+                        } else {
+                            format!("{owner_name}.{name}")
+                        };
+                        return vec!["fn".to_string(), qualified];
+                    }
                 }
-                items.sort();
-                // crashlink `repr(items)` of sorted (k, _plain(v)) pairs.
-                let repr = format!("{:?}", items);
-                return vec!["const".to_string(), desc, repr];
+                vec!["anon".to_string(), (self.function_digest)(fun)]
             }
-        } else if matches!(ty, Type::Obj(_) | Type::Struct(_) | Type::Enum { .. } | Type::Abstract { .. }) {
-            return vec!["global".to_string(), desc];
         }
-        self.unstable.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The function run by a method call when the slot cannot be overridden.
+    pub fn devirtualise(&self, code: &Bytecode, obj_type: &Type, field: i32) -> Option<Vec<String>> {
+        let targets = self.method_targets(code, obj_type, field)?;
+        let base = targets.base?;
+        if targets.implementations.as_ref() != [base] {
+            return None;
+        }
+        Some(self.function(code, base))
+    }
+
+    /// Every implementation of the vtable slot on this receiver or its subclasses.
+    pub fn method_impls(&self, code: &Bytecode, obj_type: &Type, field: i32) -> Vec<usize> {
+        self.method_targets(code, obj_type, field)
+            .map_or_else(Vec::new, |targets| targets.implementations.to_vec())
+    }
+
+    fn method_targets(&self, code: &Bytecode, obj_type: &Type, field: i32) -> Option<MethodTargets> {
+        if field < 0 { return None; }
+        let &root = self.index.type_indices.get(&(obj_type as *const Type as usize))?;
+        let key = (root, field);
+        if let Some(targets) = self.index.methods.read().unwrap().get(&key) {
+            return Some(targets.clone());
+        }
+        let base = method_proto(code, obj_type.as_obj()?, field).map(|proto| proto.findex.0);
+        let mut out = Vec::new();
+        let mut seen_functions = HashSet::new();
+        if let Some(base) = base {
+            out.push(base);
+            seen_functions.insert(base);
+        }
+        let mut seen_types = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(ti) = stack.pop() {
+            if !seen_types.insert(ti) { continue; }
+            let obj = code.types[ti].as_obj().expect("indexed object type");
+            // The inherited root target is the only one not necessarily
+            // declared in this subtree. Visit local overrides by slot.
+            for proto in obj.protos.iter().filter(|p| p.pindex == field) {
+                if seen_functions.insert(proto.findex.0) { out.push(proto.findex.0); }
+            }
+            stack.extend(self.index.children.get(&ti).into_iter().flatten().copied());
+        }
+        let targets = MethodTargets { base, implementations: out.into() };
+        self.index.methods.write().unwrap().insert(key, targets.clone());
+        Some(targets)
+    }
+
+    fn disambiguate(&self, slots: HashMap<usize, SlotName<'_>>) -> SlotNames {
+        let mut counts = HashMap::<&str, usize>::new();
+        for slot in slots.values() {
+            *counts.entry(slot.name).or_default() += 1;
+        }
+        Arc::new(slots.into_iter().map(|(i, slot)| {
+            let name = if counts[slot.name] > 1 {
+                qualified_slot(&self.canonical(slot.owner), slot.name, slot.occurrence)
+            } else {
+                slot.name.to_string()
+            };
+            (i, name)
+        }).collect())
+    }
+
+    fn slot_names(&self, code: &Bytecode, ty: &Type, methods: bool) -> Option<SlotNames> {
+        let cache = if methods { &self.index.method_names } else { &self.index.fields };
+        let index = self.index.type_indices.get(&(ty as *const Type as usize)).copied();
+        if let Some(cached) = index.and_then(|i| cache.read().unwrap().get(&i).cloned()) {
+            return Some(cached);
+        }
+        let mut slots = HashMap::new();
+        match ty {
+            Type::Obj(obj) | Type::Struct(obj) if methods => {
+                for obj in hierarchy(code, obj)? {
+                    let owner = code.strings.get(obj.name.0)?.as_str();
+                    let mut local = HashMap::<&str, usize>::new();
+                    for p in obj.protos.iter().filter(|p| p.pindex >= 0) {
+                        let name = code.strings.get(p.name.0)?.as_str();
+                        let occurrence = local.entry(name).or_default();
+                        slots.entry(p.pindex as usize).or_insert(SlotName { owner, name, occurrence: *occurrence });
+                        *occurrence += 1;
+                    }
+                }
+            }
+            Type::Obj(obj) | Type::Struct(obj) => {
+                for obj in hierarchy(code, obj)?.into_iter().rev() {
+                    let owner = code.strings.get(obj.name.0)?.as_str();
+                    append_fields(code, owner, declared_fields(obj), &mut slots)?;
+                }
+            }
+            Type::Virtual { fields } if !methods => append_fields(code, "virtual", fields, &mut slots)?,
+            _ => return None,
+        }
+        let names = self.disambiguate(slots);
+        if let Some(i) = index {
+            cache.write().unwrap().insert(i, names.clone());
+        }
+        Some(names)
+    }
+
+    /// The name addressed by a method operand (a vtable slot, not a data field).
+    pub fn method(&self, code: &Bytecode, obj_type: &Type, field: i32) -> String {
+        if let Ok(slot) = usize::try_from(field) {
+            let methods = !matches!(obj_type, Type::Virtual { .. });
+            if let Some(name) = self.slot_names(code, obj_type, methods).and_then(|names| names.get(&slot).cloned()) {
+                return name;
+            }
+        }
+        self.unstable.store(true, Ordering::Relaxed);
+        format!("field{field}")
+    }
+
+    /// The name addressed by a flattened data field operand.
+    pub fn field(&self, code: &Bytecode, obj_type: &Type, field: usize) -> String {
+        self.slot_names(code, obj_type, false)
+            .and_then(|names| names.get(&field).cloned())
+            .unwrap_or_else(|| {
+                self.unstable.store(true, Ordering::Relaxed);
+                format!("field{field}")
+            })
+    }
+
+    /// Recover only straight-line startup writes. The compiler assigns enum
+    /// globals in first-use order, not in constructor order.
+    fn enum_globals(&self, code: &Bytecode) -> HashMap<usize, Vec<String>> {
+        use Opcode::*;
+        let mut result = HashMap::new();
+        let Some(FunPtr::Fun(entry)) = findex_fun(code, code.entrypoint.0) else { return result };
+        if entry.ops.iter().any(|op| matches!(op,
+            JTrue { .. } | JFalse { .. } | JNull { .. } | JNotNull { .. } |
+            JSLt { .. } | JSGte { .. } | JSGt { .. } | JSLte { .. } | JULt { .. } |
+            JUGte { .. } | JNotLt { .. } | JNotGte { .. } | JEq { .. } | JNotEq { .. } |
+            JAlways { .. } | Switch { .. } | Trap { .. }
+        )) { return result; }
+        for (i, header) in entry.ops.windows(4).enumerate() {
+            let [Type { dst: a, .. }, Type { dst: b, ty },
+                 Call2 { dst, fun, arg0, arg1 }, Field { dst: array, obj, field }] = header else { continue };
+            if a == b || a != arg0 || b != arg1 || obj != dst { continue; }
+            let Some(hlbc::Type::Enum { constructs, .. }) = code.types.get(ty.0) else { continue };
+            let Some((owner, "initEnum", _)) = function_owner(code, fun.0) else { continue };
+            if owner.name(code).as_str() != "$Type" { continue; }
+            let Some(class) = entry.regs.get(obj.0 as usize).and_then(|t| code.types.get(t.0)) else { continue };
+            let Some(names) = self.slot_names(code, class, false) else { continue };
+            if class.as_obj().is_none() || names.get(&field.0).map(std::string::String::as_str) != Some("__evalues__") { continue; }
+            let desc = self.type_index(code, ty.0);
+            if desc == "enum:__ClosureCtx" { continue; }
+            for group in entry.ops[i + 4..].chunks_exact(4) {
+                let [Int { dst: index, ptr }, GetArray { dst: value, array: source, index: key },
+                     SafeCast { dst: cast, src }, SetGlobal { global, src: stored }] = group else { break };
+                if array != source || array == index || index != key || value != src || cast != stored
+                    || entry.regs.get(cast.0 as usize) != Some(ty) || code.globals.get(global.0) != Some(ty) { break; }
+                let Some(&tag) = code.ints.get(ptr.0) else { break };
+                let Some(ctor) = constructs.get(tag as usize) else { break };
+                if ctor.params.is_empty() {
+                    result.insert(global.0, vec!["enum".into(), desc.clone(), tag.to_string(), ctor.name(code).to_string()]);
+                }
+                if array == value || array == cast { break; }
+            }
+        }
+        result
+    }
+
+    fn global_names(&self, code: &Bytecode) -> HashMap<usize, Vec<String>> {
+        let mut constants = HashMap::new();
+        for constant in code.constants.as_deref().unwrap_or_default() {
+            constants.entry(constant.global.0).and_modify(|c| *c = None).or_insert(Some(constant));
+        }
+        let mut enums = self.enum_globals(code);
+        let mut writes = HashMap::new();
+        for op in code.functions.iter().flat_map(|f| &f.ops) {
+            if let Opcode::SetGlobal { global, .. } = op {
+                *writes.entry(global.0).or_insert(0usize) += 1;
+            }
+        }
+        let mut candidates = HashMap::new();
+        for (index, ty) in code.globals.iter().enumerate() {
+            let mut owners: Vec<_> = self.index.global_owners.get(&index).into_iter().flatten()
+                .map(|&i| self.type_index(code, i)).filter(|s| s != "enum:__ClosureCtx").collect();
+            owners.sort_unstable();
+            let Some(ty_def) = code.types.get(ty.0) else { continue };
+            let token = match constants.get(&index) {
+                Some(Some(constant)) => {
+                    let Some(items) = self.constant_items(code, ty_def, &constant.fields) else { continue };
+                    if let Some(text) = string_literal(code, ty_def, &items) {
+                        vec!["str".to_string(), text.to_string()]
+                    } else {
+                        let mut items = items;
+                        items.sort_unstable();
+                        let mut token = vec!["const".to_string(), self.type_index(code, ty.0), format!("{items:?}")];
+                        token.append(&mut owners);
+                        token
+                    }
+                }
+                None if owners.is_empty() && writes.get(&index) == Some(&1) => {
+                    let Some(token) = enums.remove(&index) else { continue };
+                    token
+                }
+                None if !owners.is_empty() => {
+                    let mut token = vec!["global".to_string(), self.type_index(code, ty.0)];
+                    token.append(&mut owners);
+                    token
+                }
+                _ => continue,
+            };
+            // Equal initial contents need not mean the same mutable cell.
+            candidates.entry(token).and_modify(|g| *g = None).or_insert(Some(index));
+        }
+        candidates.into_iter().filter_map(|(token, index)| {
+            let i = index?;
+            if token[0] == "str" && writes.contains_key(&i) { return None; }
+            Some((i, token))
+        }).collect()
+    }
+
+    fn constant_items(
+        &self, code: &Bytecode, ty: &Type, indices: &[usize],
+    ) -> Option<Vec<(String, &'static str, String)>> {
+        let fields = object_fields(code, ty.as_obj()?)?;
+        if fields.len() != indices.len() { return None; }
+        let slots = self.slot_names(code, ty, false)?;
+        fields.iter().zip(indices).enumerate().map(|(slot, (field, &index))| {
+            let ty = code.types.get(field.t.0)?;
+            let value = match ty {
+                Type::I32 | Type::UI8 | Type::UI16 | Type::I64 => code.ints.get(index)?.to_string(),
+                Type::F32 | Type::F64 => format!("{:016x}", code.floats.get(index)?.to_bits()),
+                Type::Bytes => code.strings.get(index)?.to_string(),
+                _ => return None,
+            };
+            Some((slots.get(&slot)?.clone(), type_kind_name(ty), value))
+        }).collect()
+    }
+
+    /// Name a global by its unique holder or a supported constant initializer.
+    pub fn global_(&self, code: &Bytecode, gindex: usize) -> Vec<String> {
+        if let Some(token) = self.index.globals.get_or_init(|| self.global_names(code)).get(&gindex) {
+            return token.clone();
+        }
+        self.unstable.store(true, Ordering::Relaxed);
+        let desc = code.globals.get(gindex)
+            .filter(|ty| ty.0 < code.types.len())
+            .map_or_else(|| "?".to_string(), |ty| self.type_index(code, ty.0));
         vec!["global?".to_string(), desc, gindex.to_string()]
     }
 }
 
-/// crashlink `reg_kind`: the kind tag of the type of register `reg`.
+fn ancestors<'a>(code: &'a Bytecode, obj: &'a TypeObj) -> impl Iterator<Item = &'a TypeObj> {
+    std::iter::successors(Some(obj), |obj| code.types.get(obj.super_?.0)?.as_obj())
+        .take(code.types.len() + 1)
+}
+
+fn method_proto<'a>(code: &'a Bytecode, obj: &'a TypeObj, field: i32) -> Option<&'a ObjProto> {
+    if field < 0 { return None; }
+    ancestors(code, obj).find_map(|obj| obj.protos.iter().find(|p| p.pindex == field))
+}
+
+fn hierarchy<'a>(code: &'a Bytecode, mut obj: &'a TypeObj) -> Option<Vec<&'a TypeObj>> {
+    let mut out = Vec::new();
+    for _ in 0..=code.types.len() {
+        out.push(obj);
+        let Some(parent) = obj.super_ else { return Some(out) };
+        obj = code.types.get(parent.0)?.as_obj()?;
+    }
+    None
+}
+
+fn declared_fields(obj: &TypeObj) -> &[ObjField] {
+    if obj.own_fields.is_empty() && obj.super_.is_none() {
+        &obj.fields
+    } else {
+        &obj.own_fields
+    }
+}
+
+fn object_fields<'a>(code: &'a Bytecode, obj: &'a TypeObj) -> Option<Cow<'a, [ObjField]>> {
+    if !obj.fields.is_empty() { return Some(Cow::Borrowed(&obj.fields)); }
+    if obj.super_.is_none() { return Some(Cow::Borrowed(&obj.own_fields)); }
+    // In-memory fixtures may not have run the loader's flattening pass.
+    Some(Cow::Owned(hierarchy(code, obj)?.into_iter().rev()
+        .flat_map(declared_fields).cloned().collect()))
+}
+
+fn append_fields<'a>(
+    code: &'a Bytecode, owner: &'a str, fields: &[ObjField], slots: &mut HashMap<usize, SlotName<'a>>,
+) -> Option<()> {
+    let mut local = HashMap::<&str, usize>::new();
+    for field in fields {
+        let name = code.strings.get(field.name.0)?.as_str();
+        let occurrence = local.entry(name).or_default();
+        slots.insert(slots.len(), SlotName { owner, name, occurrence: *occurrence });
+        *occurrence += 1;
+    }
+    Some(())
+}
+
+fn string_literal<'a>(code: &Bytecode, ty: &Type, items: &'a [(String, &str, String)]) -> Option<&'a str> {
+    let [bytes, length] = items else { return None };
+    if ty.as_obj()?.name(code).as_str() == "String"
+        && bytes.0 == "bytes" && bytes.1 == "Bytes"
+        && length.0 == "length" && length.1 == "I32"
+        && length.2.parse::<usize>().ok()? == bytes.2.encode_utf16().count()
+    {
+        Some(&bytes.2)
+    } else {
+        None
+    }
+}
+
 pub fn reg_kind(namer: &Namer, code: &Bytecode, func: &Function, reg: usize) -> u8 {
     namer.kind_of(code, func.regs[reg].0)
 }
 
-/// Whether a kind tag denotes an integer-like value.
 pub fn is_int_like(kind: u8) -> bool {
     INT_KINDS.contains(&kind)
 }
 
-/// Whether a kind tag denotes a float value.
 pub fn is_float_like(kind: u8) -> bool {
     FLOAT_KINDS.contains(&kind)
 }
 
-/// crashlink `optional_name`: the full function name, or `None` for "<none>".
+/// The qualified name of a function, or `None` if it has no proto or binding.
 pub fn optional_name(code: &Bytecode, func: &FunPtr<'_>) -> Option<String> {
-    let name = full_func_name(code, *func);
-    if name == "<none>" {
-        None
-    } else {
-        Some(name)
+    match func {
+        FunPtr::Native(n) => Some(format!("{}.{}", n.lib(code), n.name(code))),
+        FunPtr::Fun(f) => function_owner(code, f.findex.0)
+            .map(|(owner, name, _)| format!("{}.{name}", owner.name(code))),
     }
 }

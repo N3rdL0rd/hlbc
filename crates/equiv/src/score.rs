@@ -756,14 +756,38 @@ pub fn is_equivalent(
 pub struct FunctionResult {
     /// "matched" | "partial" | "equivalent" | "missing"
     pub status: String,
+    /// Similarity, or 1.0 if proven. The numeric score alone is not proof.
     pub score: f64,
     pub orig_ops: usize,
     pub recomp_ops: usize,
-    /// "exact" | "proven" | "skipped" | "unsupported" | "different" | "missing"
+    /// "proven" | "skipped" | "unsupported" | "different" | "missing"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub equivalence: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature_reason: Option<String>,
+}
+
+impl FunctionResult {
+    fn missing(orig_ops: usize) -> Self {
+        Self {
+            status: "missing".into(),
+            score: 0.0,
+            orig_ops,
+            recomp_ops: 0,
+            equivalence: Some("missing".into()),
+            signature_reason: None,
+        }
+    }
+}
+
+/// Resolve exactly one bytecode function by full name. Native-only names and
+/// collisions have no usable pairing.
+pub fn unique_function<'a>(
+    code: &'a Bytecode,
+    index: &SearchIndex,
+    name: &str,
+) -> Option<&'a Function> {
+    index.find_unique(code, name)?.as_fn()
 }
 
 /// Compare one original function against the recompiled image.
@@ -781,42 +805,47 @@ pub fn compare_function(
     recomp_signer: &Signer<'_>,
     use_equivalence: bool,
 ) -> FunctionResult {
+    compare_pair(
+        original,
+        orig_func,
+        recompiled,
+        recomp_func,
+        use_equivalence.then_some((orig_signer, recomp_signer)),
+    )
+}
+
+fn compare_pair(
+    original: &Bytecode,
+    orig_func: &Function,
+    recompiled: &Bytecode,
+    recomp_func: Option<&Function>,
+    signers: Option<(&Signer<'_>, &Signer<'_>)>,
+) -> FunctionResult {
     let Some(recomp_func) = recomp_func else {
-        return FunctionResult {
-            status: "missing".into(),
-            score: 0.0,
-            orig_ops: func_asm_lines(original, orig_func).len(),
-            recomp_ops: 0,
-            equivalence: Some("missing".into()),
-            signature_reason: None,
-        };
+        return FunctionResult::missing(orig_func.ops.len());
     };
 
     let a = func_asm_lines(original, orig_func);
     let b = func_asm_lines(recompiled, recomp_func);
-    let s = score(&a, &b);
+    let identical = a == b;
     let mut result = FunctionResult {
-        status: if s == 1.0 { "matched" } else { "partial" }.into(),
-        score: s,
+        status: "partial".into(),
+        score: if identical { 1.0 } else { score(&a, &b) },
         orig_ops: a.len(),
         recomp_ops: b.len(),
         equivalence: None,
         signature_reason: None,
     };
 
-    if s == 1.0 {
-        result.equivalence = Some("exact".into());
-        return result;
-    }
-    if !use_equivalence {
+    let Some((orig_signer, recomp_signer)) = signers else {
         result.equivalence = Some("skipped".into());
         return result;
-    }
+    };
 
     let orig_sig = orig_signer.signature(orig_func);
     let recomp_sig = recomp_signer.signature(recomp_func);
     if orig_sig.matches(&recomp_sig) {
-        result.status = "equivalent".into();
+        result.status = if identical { "matched" } else { "equivalent" }.into();
         result.score = 1.0;
         result.equivalence = Some("proven".into());
     } else if orig_sig.digest.is_none() || recomp_sig.digest.is_none() {
@@ -851,7 +880,7 @@ pub struct CompareOptions<'a> {
     /// `strict` signatures (ignore throwing checks when false; Python
     /// `--relaxed` maps to `strict=false`).
     pub strict: bool,
-    /// Run behavioural-signature equivalence on non-exact matches.
+    /// Check behavioural signatures. Disabling this reports similarity only.
     pub use_equivalence: bool,
     /// Optional filter on original function names (e.g. game-only).
     pub name_filter: Option<&'a dyn Fn(&str) -> bool>,
@@ -903,46 +932,41 @@ pub fn compare_projects(
 ) -> ProjectReport {
     let recomp_idx = SearchIndex::build(recompiled);
 
-    // Enumerate original functions (Function only, not Native — crashlink
-    // filters `isinstance(funcs[0], Function)`). We iterate `code.functions()`
-    // and keep `FunPtr::Fun`, computing the full name the same way
-    // `SearchIndex::build` does.
-    // crashlink's SearchIndex._full maps name -> [funcs]; _compare_project
-    // takes funcs[0] only. Dedup keeping first occurrence per name.
-    let mut names: Vec<(String, usize)> = Vec::new(); // (full name, functions index)
-    let mut seen: HashSet<String> = HashSet::new();
-    for (i, f) in original.functions.iter().enumerate() {
-        let fp = FunPtr::Fun(f);
-        let full = full_func_name(original, fp);
-        if seen.insert(full.clone())
-            && opts.name_filter.map(|f| f(&full)).unwrap_or(true)
-        {
-            names.push((full, i));
+    // Report each original bytecode function name once. A collision has no
+    // unique original body, even if one of the names belongs to a native.
+    let mut names = HashMap::new();
+    for f in &original.functions {
+        let name = full_func_name(original, FunPtr::Fun(f));
+        if opts.name_filter.map_or(true, |filter| filter(&name)) {
+            names
+                .entry(name)
+                .and_modify(|found| *found = None)
+                .or_insert(Some(f));
+        }
+    }
+    for n in &original.natives {
+        if let Some(found) = names.get_mut(&full_func_name(original, FunPtr::Native(n))) {
+            *found = None;
         }
     }
 
-    let orig_signer = Signer::new(original, opts.strict, true);
-    let recomp_signer = Signer::new(recompiled, opts.strict, true);
+    let signers = opts.use_equivalence.then(|| {
+        (
+            Signer::new(original, opts.strict, true),
+            Signer::new(recompiled, opts.strict, true),
+        )
+    });
+    let signers = signers.as_ref().map(|(orig, recomp)| (orig, recomp));
 
     let results: HashMap<String, FunctionResult> = names
-        .par_iter()
-        .map(|(name, fi)| {
-            let orig_fun = &original.functions[*fi];
-            // Same-name lookup in recomp image; only Function counts.
-            let recomp_fun = recomp_idx
-                .find(recompiled, name)
-                .into_iter()
-                .find_map(|f| f.as_fn());
-            let r = compare_function(
-                original,
-                orig_fun,
-                recompiled,
-                recomp_fun,
-                &orig_signer,
-                &recomp_signer,
-                opts.use_equivalence,
-            );
-            (name.clone(), r)
+        .into_par_iter()
+        .map(|(name, orig_fun)| {
+            let Some(orig_fun) = orig_fun else {
+                return (name, FunctionResult::missing(0));
+            };
+            let recomp_fun = unique_function(recompiled, &recomp_idx, &name);
+            let r = compare_pair(original, orig_fun, recompiled, recomp_fun, signers);
+            (name, r)
         })
         .collect();
 
@@ -991,7 +1015,6 @@ pub fn compare_projects(
 
 /// Verdict strings used by `score_server.py` / `score_fast.py` output.
 pub mod verdict {
-    pub const EXACT: &str = "EXACT";
     pub const EQUIVALENT: &str = "EQUIVALENT";
     pub const DIFFERENT: &str = "DIFFERENT";
     pub const MISSING: &str = "MISSING";
@@ -1003,6 +1026,7 @@ pub mod verdict {
 #[derive(Debug, Clone, Serialize)]
 pub struct ScoreOneResult {
     pub name: String,
+    /// Raw opcode similarity, independent of the verdict.
     pub score: f64,
     pub verdict: String,
     pub orig_ops: usize,
@@ -1028,11 +1052,9 @@ pub struct ScoreOneResult {
 /// as Python's `difflib.unified_diff(..., n=2)`).
 ///
 /// Verdict logic (Python):
-///   - missing in original -> MISSING, missing_in="original"
-///   - missing in recomp   -> MISSING, missing_in="recompiled"
+///   - no unique bytecode function in either image -> MISSING
 ///   - signature proves equivalence -> EQUIVALENT
-///   - opcode lines identical -> EXACT
-///   - otherwise -> DIFFERENT
+///   - otherwise -> DIFFERENT, even when the raw opcode score is 1.0
 pub fn score_one(
     original: &Bytecode,
     orig_idx: &SearchIndex,
@@ -1044,8 +1066,45 @@ pub fn score_one(
     orig_signer: &Signer<'_>,
     recomp_signer: &Signer<'_>,
 ) -> ScoreOneResult {
-    let of = orig_idx.find(original, name);
-    let Some(orig_fun) = of.iter().find_map(|f| f.as_fn()) else {
+    score_pair(
+        original,
+        orig_idx,
+        code,
+        idx,
+        name,
+        recomp_name,
+        want_diff,
+        Some((orig_signer, recomp_signer)),
+    )
+}
+
+/// Score opcode similarity without making an equivalence claim.
+pub fn score_one_opcodes(
+    original: &Bytecode,
+    orig_idx: &SearchIndex,
+    code: &Bytecode,
+    idx: &SearchIndex,
+    name: &str,
+    recomp_name: Option<&str>,
+    want_diff: bool,
+) -> ScoreOneResult {
+    score_pair(
+        original, orig_idx, code, idx, name, recomp_name, want_diff, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_pair(
+    original: &Bytecode,
+    orig_idx: &SearchIndex,
+    code: &Bytecode,
+    idx: &SearchIndex,
+    name: &str,
+    recomp_name: Option<&str>,
+    want_diff: bool,
+    signers: Option<(&Signer<'_>, &Signer<'_>)>,
+) -> ScoreOneResult {
+    let Some(orig_fun) = unique_function(original, orig_idx, name) else {
         return ScoreOneResult {
             name: name.to_string(),
             score: 0.0,
@@ -1058,13 +1117,12 @@ pub fn score_one(
             error: None,
         };
     };
-    let rf = idx.find(code, recomp_name.unwrap_or(name));
-    let Some(recomp_fun) = rf.iter().find_map(|f| f.as_fn()) else {
+    let Some(recomp_fun) = unique_function(code, idx, recomp_name.unwrap_or(name)) else {
         return ScoreOneResult {
             name: name.to_string(),
             score: 0.0,
             verdict: verdict::MISSING.into(),
-            orig_ops: func_asm_lines(original, orig_fun).len(),
+            orig_ops: orig_fun.ops.len(),
             recomp_ops: 0,
             missing_in: Some("recompiled".into()),
             diff: None,
@@ -1075,21 +1133,24 @@ pub fn score_one(
     let oa = func_asm_lines(original, orig_fun);
     let rb = func_asm_lines(code, recomp_fun);
     // Compute SequenceMatcher blocks once and reuse for score + diff.
-    let blocks = matching_blocks(&oa, &rb);
-    let s = score_blocks(&oa, &rb, &blocks);
-    let so = orig_signer.signature(orig_fun);
-    let sr = recomp_signer.signature(recomp_fun);
-    let v = if so.digest.is_some() && so.matches(&sr) {
+    let (s, diff) = if oa == rb {
+        (1.0, want_diff.then(String::new))
+    } else {
+        let blocks = matching_blocks(&oa, &rb);
+        (
+            score_blocks(&oa, &rb, &blocks),
+            want_diff.then(|| unified_diff_blocks(&oa, &rb, &blocks, "orig", "rec", 2)),
+        )
+    };
+    let proven = signers.is_some_and(|(orig_signer, recomp_signer)| {
+        orig_signer
+            .signature(orig_fun)
+            .matches(&recomp_signer.signature(recomp_fun))
+    });
+    let v = if proven {
         verdict::EQUIVALENT
-    } else if s == 1.0 {
-        verdict::EXACT
     } else {
         verdict::DIFFERENT
-    };
-    let diff = if want_diff {
-        Some(unified_diff_blocks(&oa, &rb, &blocks, "orig", "rec", 2))
-    } else {
-        None
     };
     ScoreOneResult {
         name: name.to_string(),
@@ -1099,7 +1160,9 @@ pub fn score_one(
         recomp_ops: rb.len(),
         missing_in: None,
         diff,
-        recomp_name: recomp_name.map(|s| s.to_string()),
+        recomp_name: recomp_name
+            .filter(|&recomp_name| recomp_name != name)
+            .map(String::from),
         error: None,
     }
 }
@@ -1150,7 +1213,8 @@ pub fn variant_pairs<'a>(
         let key = stem(name);
         if let Some(siblings) = matches.get(&key) {
             let mut sibs = siblings.clone();
-            sibs.sort_by_key(|(n, _)| *n);
+            sibs.sort_unstable();
+            sibs.dedup();
             for (_, full) in sibs {
                 out.push((*name, Some(full)));
             }
