@@ -332,6 +332,35 @@ fn arithmetic_overwriting_one_phi_input_does_not_recover_the_old_constant() {
 }
 
 #[test]
+fn a_temporary_before_the_first_ref_is_not_observable_by_an_earlier_call() {
+    let f = Fixture::new(&[]);
+    let sign = |before, passed, after| {
+        let call = Call1 {
+            dst: Reg(2),
+            fun: f.callee(),
+            arg0: Reg(1),
+        };
+        f.sign(
+            &[f.int, f.reference, f.int],
+            vec![
+                int(0, before),
+                Null { dst: Reg(1) },
+                call.clone(),
+                int(0, passed),
+                address(1, 0),
+                call.clone(),
+                int(0, after),
+                call,
+                ret(2),
+            ],
+        )
+    };
+    assert_eq!(sign(1, 2, 3), sign(0, 2, 3));
+    assert_ne!(sign(1, 2, 3), sign(1, 0, 3));
+    assert_ne!(sign(1, 2, 3), sign(1, 2, 0));
+}
+
+#[test]
 fn calls_can_write_through_a_reference() {
     let mut f = Fixture::new(&[]);
     f.set_callee(

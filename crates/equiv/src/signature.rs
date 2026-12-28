@@ -231,7 +231,7 @@ impl Inner {
         }
         let header = format!(
             "v{}|strict={}|ip={}|type={}",
-            3,
+            4,
             self.strict as u8,
             self.ignore_positions as u8,
             type_index

@@ -472,8 +472,8 @@ fn normalise_cond(
     }
 }
 
-/// Comparisons may call user code or dereference a nullable Type. Preserve the
-/// original opcode and operand order in either case.
+/// Comparisons may call user code or dereference a nullable Type. Equality
+/// and inequality perform the same comparison; never swap the operands.
 fn comparison_effect(op: &Opcode, code: &Bytecode, a: RefType, b: RefType) -> Option<&'static str> {
     let dynamic = |t: RefType| matches!(code.types[t.0], Type::Dyn | Type::Fun(_));
     let custom = || {
@@ -491,8 +491,7 @@ fn comparison_effect(op: &Opcode, code: &Bytecode, a: RefType, b: RefType) -> Op
         return None;
     }
     Some(match op {
-        Opcode::JEq { .. } => "effect:JEq",
-        Opcode::JNotEq { .. } => "effect:JNotEq",
+        Opcode::JEq { .. } | Opcode::JNotEq { .. } => "effect:JEq",
         Opcode::JSLt { .. } => "effect:JSLt",
         Opcode::JSGte { .. } => "effect:JSGte",
         Opcode::JSGt { .. } => "effect:JSGt",
@@ -971,7 +970,7 @@ pub fn lift(
                     {
                         pred = effect;
                         operands = [a, b];
-                        negated = false;
+                        negated = matches!(last, Opcode::JNotEq { .. });
                     }
                 }
                 let arity = if matches!(pred, "true" | "null") { 1 } else { 2 };

@@ -617,6 +617,8 @@ struct Builder<'a> {
     handler_of: HashMap<u32, u32>,
     /// block -> cells whose address was taken in it or a block reaching it.
     ref_reach: Vec<HashSet<u32>>,
+    /// Cells whose address may already have been taken at this instruction.
+    addressed: HashSet<u32>,
     /// findex -> param index -> default constant key for by-ref optional params.
     opt_defaults: HashMap<usize, HashMap<usize, Option<(String, Vec<Attr>)>>>,
     /// Call, argument position, pending value and expected default, checked after sealing.
@@ -694,6 +696,7 @@ impl<'a> Builder<'a> {
             processed: HashSet::new(),
             handler_of: HashMap::new(),
             ref_reach: Vec::new(),
+            addressed: HashSet::new(),
             opt_defaults: HashMap::new(),
             deferred_calls: Vec::new(),
         };
@@ -1664,7 +1667,7 @@ impl<'a> Builder<'a> {
                 let cell = self.cells[&r];
                 let in_live = self.live_out[b as usize].contains(&r);
                 let in_reach = self.ref_reach[b as usize].contains(&cell);
-                if protected || in_live || in_reach {
+                if !self.lifted.traps.is_empty() || in_live || in_reach {
                     self.flush_cell(r, b);
                 }
             }
@@ -1763,7 +1766,7 @@ impl<'a> Builder<'a> {
             if self.enclosing.contains_key(&b)
                 || matches!(kind, "call" | "callmethod" | "callclosure" | "Setref" | "compare")
             {
-                self.flush_cells(b);
+                self.flush_cells(b, true);
             } else {
                 for &arg in &args {
                     let found = &self.g.nodes[self.g.find(arg) as usize];
@@ -1791,8 +1794,10 @@ impl<'a> Builder<'a> {
         node
     }
 
-    fn flush_cells(&mut self, b: u32) {
-        let mut regs: Vec<_> = self.cell_pending.keys().copied().collect();
+    fn flush_cells(&mut self, b: u32, addressed_only: bool) {
+        let mut regs: Vec<_> = self.cell_pending.keys().copied().filter(|r| {
+            !addressed_only || !self.lifted.traps.is_empty() || self.addressed.contains(&self.cells[r])
+        }).collect();
         regs.sort_unstable();
         for reg in regs {
             self.flush_cell(reg, b);
@@ -2437,6 +2442,14 @@ impl<'a> Builder<'a> {
             self.facts.clear();
         }
         self.cell_pending.clear();
+        // A temporary reused for a future Ref is private until its address
+        // is taken. Include loop back edges, and stay conservative in traps.
+        self.addressed.clear();
+        if !self.cells.is_empty() && self.lifted.traps.is_empty() {
+            for &pred in &self.lifted.preds[b as usize] {
+                self.addressed.extend(&self.ref_reach[pred as usize]);
+            }
+        }
         if let Some(id) = handler {
             let reg = self.lifted.blocks[id as usize].term.regs[0];
             let exc = self.g.pure("exc", vec![Attr::Int(id as i64)], Vec::new(), true, &self.reg_desc[reg as usize]);
@@ -3014,7 +3027,8 @@ impl<'a> Builder<'a> {
                 self.put(dst.0, b, node);
             }
             Opcode::Ref { dst, src } => {
-                let cell = *self.cells.get(&src.0).unwrap_or(&0);
+                let cell = self.cells[&src.0];
+                self.addressed.insert(cell);
                 let ddesc = self.reg_desc[dst.0 as usize].clone();
                 let node = self.g.pure(
                     "ref",
@@ -3034,7 +3048,7 @@ impl<'a> Builder<'a> {
                     let cell = rf.attrs[0].as_int().unwrap() as u32;
                     self.flush_cell(self.cell_reg[&cell], b);
                 } else {
-                    self.flush_cells(b);
+                    self.flush_cells(b, false);
                 }
                 let mem = self.read(MEM, b);
                 let node = self.g.pure(

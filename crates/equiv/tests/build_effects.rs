@@ -32,6 +32,53 @@ fn sign(regs: Vec<Type>, params: usize, mut ops: Vec<Opcode>) -> Signature {
 }
 
 #[test]
+fn equality_can_invert_the_edges_but_not_the_dynamic_operands() {
+    let run = |op, no, yes| {
+        sign(
+            vec![Type::Dyn, Type::Dyn],
+            2,
+            vec![
+                op,
+                Int {
+                    dst: Reg(2),
+                    ptr: RefInt(no),
+                },
+                Ret { ret: Reg(2) },
+                Int {
+                    dst: Reg(2),
+                    ptr: RefInt(yes),
+                },
+            ],
+        )
+    };
+    let eq = run(
+        JEq {
+            a: Reg(0),
+            b: Reg(1),
+            offset: 2,
+        },
+        0,
+        1,
+    );
+    let ne = JNotEq {
+        a: Reg(0),
+        b: Reg(1),
+        offset: 2,
+    };
+    assert!(eq.matches(&run(ne.clone(), 1, 0)));
+    assert!(!eq.matches(&run(ne, 0, 1)));
+    assert!(!eq.matches(&run(
+        JNotEq {
+            a: Reg(1),
+            b: Reg(0),
+            offset: 2
+        },
+        1,
+        0
+    )));
+}
+
+#[test]
 fn an_unused_type_or_virtual_conversion_can_still_throw() {
     let zero = Int {
         dst: Reg(2),
