@@ -2763,6 +2763,9 @@ impl<'a> Builder<'a> {
                         && is_float_kind(self.reg_kind[src_reg]));
                 let node = match converted {
                     Some(c) => c,
+                    // `hl_to_virtual` returns null for null before it looks at any type.
+                    None if matches!(op, Opcode::ToVirtual { .. })
+                        && self.g.nodes[self.g.find(src_node) as usize].kind == "null" => src_node,
                     None if self.strict && matches!(op, Opcode::ToVirtual { .. }) => {
                         self.effect_full(b, name, attrs, vec![src_node], false, &ddesc)
                     }

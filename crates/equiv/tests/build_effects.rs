@@ -111,6 +111,24 @@ fn an_unused_type_or_virtual_conversion_can_still_throw() {
 }
 
 #[test]
+fn converting_null_to_a_virtual_has_no_effect() {
+    let regs = vec![Type::Dyn, Type::Virtual { fields: vec![] }];
+    let null = Null { dst: Reg(0) };
+    let zero = Int {
+        dst: Reg(2),
+        ptr: RefInt(0),
+    };
+    let convert = ToVirtual {
+        dst: Reg(1),
+        src: Reg(0),
+    };
+    let converted = sign(regs.clone(), 0, vec![null.clone(), convert, zero.clone()]);
+    let omitted = sign(regs, 0, vec![null, zero]);
+    assert!(converted.digest.is_some());
+    assert!(converted.matches(&omitted));
+}
+
+#[test]
 fn fresh_allocations_keep_their_identity_in_the_effect_chain() {
     // Comparing two separately allocated objects is not a self-comparison.
     let run = |other| {
