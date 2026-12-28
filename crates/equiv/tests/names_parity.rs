@@ -548,3 +548,86 @@ fn recursive_anonymous_callees_do_not_get_signatures() {
     assert!(result.digest.is_none());
     assert!(signer.signature(get(control)).digest.is_some());
 }
+
+/// Startup that registers an interface class object and a core type.
+fn registration(edit: impl FnOnce(&mut Vec<Opcode>)) -> (Bytecode, usize, usize) {
+    let mut code = Bytecode::default();
+    string(&mut code, "");
+    let owner = object(&mut code, "$Type", None);
+    let init = function(&mut code, RefString(0), Some(owner));
+    let register = function(&mut code, RefString(0), Some(owner));
+    proto(&mut code, owner, "initClass", -1, init);
+    proto(&mut code, owner, "register", -1, register);
+    let type_reg = ty(&mut code, Type::Type);
+    let bytes = ty(&mut code, Type::Bytes);
+    let double = ty(&mut code, Type::F64);
+    let class = object(&mut code, "Class", None);
+    let described = string(&mut code, "__type__");
+    obj_mut(&mut code, class).own_fields.push(ObjField {
+        name: described,
+        t: type_reg,
+    });
+    let shape = object(&mut code, "$Shape", Some(class));
+    let area = string(&mut code, "area");
+    let instance = ty(
+        &mut code,
+        Type::Virtual {
+            fields: vec![ObjField {
+                name: area,
+                t: double,
+            }],
+        },
+    );
+    let name = string(&mut code, "demo.Shape");
+    let float = string(&mut code, "Float");
+    let first = code.globals.len();
+    code.globals.extend([shape, class]);
+    code.entrypoint = function(&mut code, RefString(0), None);
+    let entry = code.functions.last_mut().unwrap();
+    entry.regs = vec![type_reg, type_reg, bytes, class, shape, double, class];
+    entry.ops = vec![
+        Opcode::Type { dst: Reg(0), ty: shape },
+        Opcode::Type { dst: Reg(1), ty: instance },
+        Opcode::String { dst: Reg(2), ptr: name },
+        Opcode::Call3 { dst: Reg(3), fun: init, arg0: Reg(0), arg1: Reg(1), arg2: Reg(2) },
+        Opcode::SafeCast { dst: Reg(4), src: Reg(3) },
+        Opcode::SetGlobal { global: RefGlobal(first), src: Reg(4) },
+        Opcode::New { dst: Reg(6) },
+        Opcode::Type { dst: Reg(0), ty: double },
+        Opcode::SetField { obj: Reg(6), field: RefField(0), src: Reg(0) },
+        Opcode::SetGlobal { global: RefGlobal(first + 1), src: Reg(6) },
+        Opcode::String { dst: Reg(2), ptr: float },
+        Opcode::Call2 { dst: Reg(5), fun: register, arg0: Reg(2), arg1: Reg(6) },
+    ];
+    edit(&mut entry.ops);
+    (code, first, first + 1)
+}
+
+#[test]
+fn class_objects_without_a_holder_are_named_by_startup_registration() {
+    let (code, class, core) = registration(|_| {});
+    let names = namer(&code);
+    assert_eq!(
+        names.global_(&code, class),
+        ["class", "obj:$Shape", "virt{area:F64}", "demo.Shape"]
+    );
+    assert_eq!(
+        names.global_(&code, core),
+        ["coretype", "obj:Class", "F64", "Float"]
+    );
+    assert!(!names.unstable.load(Ordering::Relaxed));
+}
+
+#[test]
+fn startup_registration_needs_the_registered_object() {
+    let unnamed = |pick: fn(usize, usize) -> usize, edit: fn(&mut Vec<Opcode>)| {
+        let (code, class, core) = registration(edit);
+        assert_eq!(namer(&code).global_(&code, pick(class, core))[0], "global?");
+    };
+    unnamed(|class, _| class, |ops| ops[4] = Opcode::Null { dst: Reg(4) });
+    unnamed(|class, _| class, |ops| ops.insert(4, Opcode::New { dst: Reg(3) }));
+    unnamed(|class, _| class, |ops| ops[2] = Opcode::Null { dst: Reg(2) });
+    unnamed(|class, _| class, |ops| ops.insert(2, Opcode::JAlways { offset: 0 }));
+    unnamed(|_, core| core, |ops| ops[8] = Opcode::Null { dst: Reg(0) });
+    unnamed(|_, core| core, |ops| ops.insert(10, Opcode::New { dst: Reg(6) }));
+}

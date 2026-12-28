@@ -7,6 +7,7 @@ use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::lift::uses_defs;
 use hlbc::index::{findex_fun, function_owner, type_kind_name};
 use hlbc::opcodes::Opcode;
 use hlbc::types::{FunPtr, Function, ObjField, ObjProto, Type, TypeObj};
@@ -473,18 +474,108 @@ impl Namer {
             })
     }
 
+    /// The entry point, if its opcodes always run in order.
+    fn startup<'a>(&self, code: &'a Bytecode) -> Option<&'a Function> {
+        use Opcode::*;
+        let Some(FunPtr::Fun(entry)) = findex_fun(code, code.entrypoint.0) else { return None };
+        (!entry.ops.iter().any(|op| matches!(op,
+            JTrue { .. } | JFalse { .. } | JNull { .. } | JNotNull { .. } |
+            JSLt { .. } | JSGte { .. } | JSGt { .. } | JSLte { .. } | JULt { .. } |
+            JUGte { .. } | JNotLt { .. } | JNotGte { .. } | JEq { .. } | JNotEq { .. } |
+            JAlways { .. } | Switch { .. } | Trap { .. }
+        ))).then_some(entry)
+    }
+
+    /// Class objects no type points at, named by the startup call that registers
+    /// them. An interface has no holder type for its class object, and neither has
+    /// a core type such as Float.
+    fn class_globals(&self, code: &Bytecode) -> HashMap<usize, Vec<String>> {
+        enum Value { Type(String), Bytes(String), New(Vec<String>), Class(Vec<String>) }
+        let mut result = HashMap::new();
+        let Some(entry) = self.startup(code) else { return result };
+        let aliased: HashSet<u32> = entry.ops.iter().filter_map(|op| match op {
+            Opcode::Ref { src, .. } => Some(src.0),
+            _ => None,
+        }).collect();
+        let calls = |fun: usize, name: &str| function_owner(code, fun)
+            .is_some_and(|(owner, method, _)| method == name && owner.name(code).as_str() == "$Type");
+        let reg_type = |reg: u32| entry.regs.get(reg as usize).copied();
+        let mut known = HashMap::<u32, Value>::new();
+        let mut stored = HashMap::<u32, Vec<usize>>::new();
+        for op in &entry.ops {
+            let mut value = None;
+            match op {
+                Opcode::Type { ty, .. } => value = Some(Value::Type(self.type_index(code, ty.0))),
+                Opcode::String { ptr, .. } => {
+                    value = code.strings.get(ptr.0).map(|s| Value::Bytes(s.to_string()));
+                }
+                Opcode::New { dst } => {
+                    value = reg_type(dst.0).map(|t| Value::New(vec![self.type_index(code, t.0)]));
+                }
+                Opcode::Mov { src, .. } | Opcode::SafeCast { src, .. } => {
+                    if let Some(Value::Class(token)) = known.get(&src.0) {
+                        value = Some(Value::Class(token.clone()));
+                    }
+                }
+                Opcode::Call3 { fun, arg0, arg1, arg2, .. } if calls(fun.0, "initClass") => {
+                    if let (Some(Value::Type(class)), Some(Value::Type(instance)), Some(Value::Bytes(name))) =
+                        (known.get(&arg0.0), known.get(&arg1.0), known.get(&arg2.0))
+                    {
+                        value = Some(Value::Class(vec!["class".into(), class.clone(), instance.clone(), name.clone()]));
+                    }
+                }
+                Opcode::SetField { obj, field, src } => {
+                    let names = reg_type(obj.0).and_then(|t| code.types.get(t.0))
+                        .filter(|ty| ty.as_obj().is_some())
+                        .and_then(|ty| self.slot_names(code, ty, false));
+                    if names.is_some_and(|n| n.get(&field.0).is_some_and(|s| s == "__type__")) {
+                        let described = match known.get(&src.0) {
+                            Some(Value::Type(ty)) => Some(ty.clone()),
+                            _ => None,
+                        };
+                        if let Some(Value::New(token)) = known.get_mut(&obj.0) {
+                            token.truncate(1);
+                            // An unknown type leaves the object without an identity.
+                            match described {
+                                Some(ty) => token.push(ty),
+                                None => token.clear(),
+                            }
+                        }
+                    }
+                }
+                Opcode::SetGlobal { global, src } => match known.get(&src.0) {
+                    Some(Value::Class(token)) => { result.insert(global.0, token.clone()); }
+                    Some(Value::New(_)) => stored.entry(src.0).or_default().push(global.0),
+                    _ => {}
+                },
+                Opcode::Call2 { fun, arg0, arg1, .. } if calls(fun.0, "register") => {
+                    if let (Some(Value::Bytes(name)), Some(Value::New(token))) = (known.get(&arg0.0), known.get(&arg1.0)) {
+                        if let [class, described] = token.as_slice() {
+                            for global in stored.get(&arg1.0).into_iter().flatten() {
+                                result.insert(*global, vec!["coretype".into(), class.clone(), described.clone(), name.clone()]);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for reg in uses_defs(op).1 {
+                known.remove(&reg);
+                stored.remove(&reg);
+                if let Some(value) = value.take().filter(|_| !aliased.contains(&reg)) {
+                    known.insert(reg, value);
+                }
+            }
+        }
+        result
+    }
+
     /// Recover only straight-line startup writes. The compiler assigns enum
     /// globals in first-use order, not in constructor order.
     fn enum_globals(&self, code: &Bytecode) -> HashMap<usize, Vec<String>> {
         use Opcode::*;
         let mut result = HashMap::new();
-        let Some(FunPtr::Fun(entry)) = findex_fun(code, code.entrypoint.0) else { return result };
-        if entry.ops.iter().any(|op| matches!(op,
-            JTrue { .. } | JFalse { .. } | JNull { .. } | JNotNull { .. } |
-            JSLt { .. } | JSGte { .. } | JSGt { .. } | JSLte { .. } | JULt { .. } |
-            JUGte { .. } | JNotLt { .. } | JNotGte { .. } | JEq { .. } | JNotEq { .. } |
-            JAlways { .. } | Switch { .. } | Trap { .. }
-        )) { return result; }
+        let Some(entry) = self.startup(code) else { return result };
         for (i, header) in entry.ops.windows(4).enumerate() {
             let [Type { dst: a, .. }, Type { dst: b, ty },
                  Call2 { dst, fun, arg0, arg1 }, Field { dst: array, obj, field }] = header else { continue };
@@ -518,7 +609,8 @@ impl Namer {
         for constant in code.constants.as_deref().unwrap_or_default() {
             constants.entry(constant.global.0).and_modify(|c| *c = None).or_insert(Some(constant));
         }
-        let mut enums = self.enum_globals(code);
+        let mut startup = self.enum_globals(code);
+        startup.extend(self.class_globals(code));
         let mut writes = HashMap::new();
         for op in code.functions.iter().flat_map(|f| &f.ops) {
             if let Opcode::SetGlobal { global, .. } = op {
@@ -545,7 +637,7 @@ impl Namer {
                     }
                 }
                 None if owners.is_empty() && writes.get(&index) == Some(&1) => {
-                    let Some(token) = enums.remove(&index) else { continue };
+                    let Some(token) = startup.remove(&index) else { continue };
                     token
                 }
                 None if !owners.is_empty() => {
