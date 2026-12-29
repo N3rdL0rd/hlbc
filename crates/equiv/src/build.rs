@@ -1660,7 +1660,7 @@ impl<'a> Builder<'a> {
         let protected = self.enclosing.contains_key(&b);
         let leaves = term == "ret" || (!protected && matches!(term, "throw" | "rethrow"));
         let mut cell_keys: Vec<u32> = self.cell_pending.keys().copied().collect();
-        cell_keys.sort();
+        cell_keys.sort_unstable_by_key(|r| self.cells[r]);
         for r in cell_keys {
             // `r` is a register; cell_pending is keyed by register.
             if !leaves {
@@ -1798,7 +1798,8 @@ impl<'a> Builder<'a> {
         let mut regs: Vec<_> = self.cell_pending.keys().copied().filter(|r| {
             !addressed_only || !self.lifted.traps.is_empty() || self.addressed.contains(&self.cells[r])
         }).collect();
-        regs.sort_unstable();
+        // Writes to distinct cells commute; register numbers are an allocation detail.
+        regs.sort_unstable_by_key(|r| self.cells[r]);
         for reg in regs {
             self.flush_cell(reg, b);
         }

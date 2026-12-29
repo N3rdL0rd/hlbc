@@ -150,6 +150,33 @@ fn ref_argument_observes_a_write_after_address_is_taken() {
 }
 
 #[test]
+fn cell_writes_before_a_call_do_not_depend_on_register_numbers() {
+    let f = Fixture::new(&[]);
+    // Constants 8 and 9 sit at pool indices 2 and 3.
+    let sign = |first: u32, second: u32, values: [usize; 2]| {
+        let call = |arg: u32| Call1 {
+            dst: Reg(4),
+            fun: f.callee(),
+            arg0: Reg(arg),
+        };
+        f.sign(
+            &[f.int, f.int, f.reference, f.reference, f.int],
+            vec![
+                int(first, values[0]),
+                int(second, values[1]),
+                address(2, first),
+                address(3, second),
+                call(2),
+                call(3),
+                ret(4),
+            ],
+        )
+    };
+    assert_eq!(sign(0, 1, [2, 3]), sign(1, 0, [2, 3]));
+    assert_ne!(sign(0, 1, [2, 3]), sign(1, 0, [3, 2]));
+}
+
+#[test]
 fn another_reference_can_change_the_default_before_the_call() {
     let f = Fixture::new(&[]);
     let sign = |arg| {
